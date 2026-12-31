@@ -1,0 +1,6 @@
+# zrm-flow Rime 默认配置补丁（严格使用精确路径补丁，保留雾凇完整的 F4 方案选单与按键默认配置）
+# 注：3 候选与 [␣, u, i] 标签仅作用在 double_pinyin.custom.yaml，不污染 F4 选单！
+
+patch:
+  schema_list:
+    - schema: double_pinyin

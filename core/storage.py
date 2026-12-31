@@ -1,0 +1,1094 @@
+"""
+Clean SQLite storage for zrm-flow:
+- Strict rhythm separation:
+  * l2_rules: 2-key single-character auto-commit ONLY (e.g. "我|de -> 的", "真的|ma -> 吗")
+  * l4_rules: 4-key two-character words (whitelist / domain / pin / blacklist)
+- Personal Knowledge Graph persistence (graph_nodes + graph_edges)
+- Completed sentence archive with scene labels (chat / code / writing / general)
+- Auto-commit feedback log, habit stats, typo rules, Dual-AI settings & reports
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+
+def default_data_dir() -> Path:
+    # Use %USERPROFILE%\.zrm-flow instead of %LOCALAPPDATA% because Microsoft Store Python
+    # virtualizes %LOCALAPPDATA% into AppContainer LocalCache, making it invisible to Win32 Weasel!
+    path = Path.home() / ".zrm-flow"
+    path.mkdir(parents=True, exist_ok=True)
+    # One-time seamless migration from legacy %LOCALAPPDATA%\zrm-flow if present
+    dst_db = path / "zrm_flow.db"
+    if not dst_db.exists():
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            old_db = Path(local_app) / "zrm-flow" / "zrm_flow.db"
+            if old_db.exists():
+                try:
+                    shutil.copy2(old_db, dst_db)
+                except OSError:
+                    pass
+    return path
+
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "enabled": True,
+    "l4_auto_commit": True,
+    "l4_unique_auto_commit": True,
+    "l2_auto_commit": True,
+    "l2_auto_promote": False,
+    "auto_push_5th_key": True,
+    "auto_commit_threshold": 0.90,
+    "auto_commit_typo": False,
+    "undo_window_sec": 4.5,
+    "sentence_idle_sec": 25.0,
+    "window_draft_ttl_sec": 60.0,
+    "mouse_click_flush": True,
+    "l68_auto_commit": True,
+    "prune_inactive_days": 90,
+    "show_ai_badge": True,
+
+    # 本地实时模型（支持 GPU 加速或纯 CPU 零显存模式）
+    "local_ai_enabled": True,
+    "local_ai_url": "http://127.0.0.1:11434",
+    "local_ai_model": "qwen2.5:0.5b",
+    "local_ai_num_ctx": 512,
+    "local_ai_keep_alive": "5m",
+    "local_ai_cpu_only": False,
+    "local_predict_l2": True,
+    "local_predict_l4": True,
+
+    # 云端习惯与图谱分析 AI（OpenAI 兼容接口）
+    "cloud_ai_enabled": False,
+    "cloud_ai_base_url": "https://api.openai.com/v1",
+    "cloud_ai_api_key": "",
+    "cloud_ai_model": "gpt-4o-mini",
+    "cloud_auto_interval_sentences": 15,
+}
+
+
+class FlowStorage:
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = db_path or (default_data_dir() / "zrm_flow.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+        self._seed_defaults()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS l4_rules (
+                    code TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    word TEXT DEFAULT '',
+                    confidence REAL DEFAULT 0.96,
+                    source TEXT DEFAULT 'user',
+                    reason TEXT DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS l2_rules (
+                    rule_key TEXT PRIMARY KEY,
+                    prev_word TEXT NOT NULL,
+                    trigger_code TEXT NOT NULL,
+                    word TEXT NOT NULL,
+                    confidence REAL DEFAULT 0.95,
+                    status TEXT DEFAULT 'active',
+                    collisions INTEGER DEFAULT 0,
+                    heal_streak INTEGER DEFAULT 0,
+                    source TEXT DEFAULT 'user',
+                    reason TEXT DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS l68_rules (
+                    code TEXT PRIMARY KEY,
+                    level TEXT NOT NULL, -- 'L6' | 'L8'
+                    word TEXT NOT NULL,
+                    confidence REAL DEFAULT 0.96,
+                    source TEXT DEFAULT 'user',
+                    reason TEXT DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS typo_rules (
+                    wrong_code TEXT PRIMARY KEY,
+                    correct_code TEXT DEFAULT '',
+                    word TEXT NOT NULL,
+                    occurrences INTEGER DEFAULT 1,
+                    confidence REAL DEFAULT 0.88,
+                    auto_commit INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    source TEXT DEFAULT 'auto',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS auto_commits (
+                    event_id TEXT PRIMARY KEY,
+                    level TEXT NOT NULL,
+                    trigger_code TEXT NOT NULL,
+                    full_code TEXT DEFAULT '',
+                    committed TEXT NOT NULL,
+                    candidates_json TEXT NOT NULL,
+                    context_before TEXT DEFAULT '',
+                    sentence_before TEXT DEFAULT '',
+                    scene TEXT DEFAULT 'general',
+                    reason TEXT NOT NULL,
+                    confidence REAL DEFAULT 0.95,
+                    verdict TEXT DEFAULT 'pending',
+                    feedback_source TEXT DEFAULT '',
+                    corrected_to TEXT DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ac_created ON auto_commits(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS word_stats (
+                    code TEXT NOT NULL,
+                    word TEXT NOT NULL,
+                    commits INTEGER DEFAULT 0,
+                    auto_accepts INTEGER DEFAULT 0,
+                    auto_rejects INTEGER DEFAULT 0,
+                    non_top1 INTEGER DEFAULT 0,
+                    streak INTEGER DEFAULT 0,
+                    last_seen REAL NOT NULL,
+                    PRIMARY KEY (code, word)
+                );
+
+                CREATE TABLE IF NOT EXISTS staging_sentences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    words_json TEXT NOT NULL,
+                    scene TEXT DEFAULT 'general',
+                    end_reason TEXT DEFAULT 'punct',
+                    hwnd INTEGER DEFAULT 0,
+                    window_title TEXT DEFAULT '',
+                    status TEXT DEFAULT 'pending', -- 'pending' | 'cleaned' | 'discarded'
+                    note TEXT DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_stg_status ON staging_sentences(status, id ASC);
+
+                CREATE TABLE IF NOT EXISTS sentences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    words_json TEXT NOT NULL,
+                    scene TEXT DEFAULT 'general',
+                    source TEXT DEFAULT 'cleaned',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sent_created ON sentences(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS graph_nodes (
+                    node_id TEXT PRIMARY KEY,
+                    node_type TEXT NOT NULL,
+                    code TEXT DEFAULT '',
+                    freq INTEGER DEFAULT 1,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS graph_edges (
+                    src TEXT NOT NULL,
+                    dst TEXT NOT NULL,
+                    edge_type TEXT NOT NULL,
+                    weight REAL DEFAULT 1.0,
+                    hits INTEGER DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (src, dst, edge_type)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ge_src ON graph_edges(src);
+                CREATE INDEX IF NOT EXISTS idx_ge_weight ON graph_edges(weight DESC);
+
+                CREATE TABLE IF NOT EXISTS raw_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS analysis_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS metrics (
+                    key TEXT PRIMARY KEY,
+                    val INTEGER DEFAULT 0
+                );
+                """
+            )
+            # Clean migration if existing v2 DB had 2-char L2 rows or missing columns
+            cols_ac = {r["name"] for r in self._conn.execute("PRAGMA table_info(auto_commits)").fetchall()}
+            if "sentence_before" not in cols_ac:
+                self._conn.execute("ALTER TABLE auto_commits ADD COLUMN sentence_before TEXT DEFAULT ''")
+            if "scene" not in cols_ac:
+                self._conn.execute("ALTER TABLE auto_commits ADD COLUMN scene TEXT DEFAULT 'general'")
+            # Enforce strict 2-key = single-char rule & migrate legacy l2_rules.full_code NOT NULL column
+            cols_sent = {r["name"] for r in self._conn.execute("PRAGMA table_info(sentences)").fetchall()}
+            if "source" not in cols_sent:
+                self._conn.execute("ALTER TABLE sentences ADD COLUMN source TEXT DEFAULT 'cleaned'")
+            cols_l2 = {r["name"] for r in self._conn.execute("PRAGMA table_info(l2_rules)").fetchall()}
+            if "full_code" in cols_l2:
+                self._conn.executescript(
+                    """
+                    CREATE TABLE l2_rules_new (
+                        rule_key TEXT PRIMARY KEY,
+                        prev_word TEXT NOT NULL,
+                        trigger_code TEXT NOT NULL,
+                        word TEXT NOT NULL,
+                        confidence REAL DEFAULT 0.95,
+                        status TEXT DEFAULT 'active',
+                        collisions INTEGER DEFAULT 0,
+                        source TEXT DEFAULT 'user',
+                        reason TEXT DEFAULT '',
+                        updated_at REAL NOT NULL
+                    );
+                    INSERT OR IGNORE INTO l2_rules_new
+                        (rule_key, prev_word, trigger_code, word, confidence, status, collisions, source, reason, updated_at)
+                    SELECT rule_key, prev_word, trigger_code, word, confidence, status, collisions, source, reason, updated_at
+                    FROM l2_rules WHERE length(word) = 1;
+                    DROP TABLE l2_rules;
+                    ALTER TABLE l2_rules_new RENAME TO l2_rules;
+                    """
+                )
+            else:
+                self._conn.execute("DELETE FROM l2_rules WHERE length(word) != 1")
+            cols_l2_now = {r["name"] for r in self._conn.execute("PRAGMA table_info(l2_rules)").fetchall()}
+            if "heal_streak" not in cols_l2_now:
+                self._conn.execute("ALTER TABLE l2_rules ADD COLUMN heal_streak INTEGER DEFAULT 0")
+            cols_ws = {r["name"] for r in self._conn.execute("PRAGMA table_info(word_stats)").fetchall()}
+            if "streak" not in cols_ws:
+                self._conn.execute("ALTER TABLE word_stats ADD COLUMN streak INTEGER DEFAULT 0")
+            self._conn.commit()
+
+    def _seed_defaults(self) -> None:
+        # 零预设起步：仅初始化默认配置与统计计数器，不写入任何预设词条、规则或图谱边
+        with self._lock:
+            cur = self._conn.cursor()
+            for k, v in DEFAULT_SETTINGS.items():
+                cur.execute(
+                    "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)",
+                    (k, json.dumps(v, ensure_ascii=False)),
+                )
+            cur.execute("INSERT OR IGNORE INTO metrics (key, val) VALUES ('seeded_v3', 1)")
+            cur.execute("INSERT OR IGNORE INTO metrics (key, val) VALUES ('seeded_l68_v2', 1)")
+            for mk in (
+                "keys_saved_l2",
+                "spaces_saved_l4",
+                "spaces_saved_l68",
+                "spaces_saved_push",
+                "no_number_selects",
+                "total_auto_commits",
+                "total_approves",
+                "total_rejects",
+                "sentences_recorded",
+                "staging_discarded",
+            ):
+                cur.execute("INSERT OR IGNORE INTO metrics (key, val) VALUES (?, 0)", (mk,))
+            self._conn.commit()
+
+    # ---------- Settings ----------
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value_json FROM settings").fetchall()
+            out = dict(DEFAULT_SETTINGS)
+            for r in rows:
+                if r["key"] in DEFAULT_SETTINGS:
+                    try:
+                        out[r["key"]] = json.loads(r["value_json"])
+                    except json.JSONDecodeError:
+                        pass
+            return out
+
+    def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cur = self._conn.cursor()
+            for k, v in updates.items():
+                if k in DEFAULT_SETTINGS:
+                    cur.execute(
+                        "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)",
+                        (k, json.dumps(v, ensure_ascii=False)),
+                    )
+            self._conn.commit()
+            return self.get_settings()
+
+    # ---------- Metrics ----------
+    def inc_metric(self, key: str, delta: int = 1) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO metrics (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val = val + excluded.val",
+                (key, delta),
+            )
+            self._conn.commit()
+
+    def get_metrics(self) -> dict[str, int]:
+        with self._lock:
+            return {r["key"]: int(r["val"]) for r in self._conn.execute("SELECT key, val FROM metrics").fetchall()}
+
+    # ---------- Staging Buffer (Bronze: pending raw fragments) ----------
+    def enqueue_staging(
+        self,
+        text: str,
+        words: list[str],
+        scene: str,
+        end_reason: str,
+        hwnd: int = 0,
+        window_title: str = "",
+    ) -> int:
+        t = text.strip()
+        if not t or not words:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO staging_sentences
+                    (text, words_json, scene, end_reason, hwnd, window_title, status, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                """,
+                (t, json.dumps(words, ensure_ascii=False), scene, end_reason, int(hwnd), window_title, time.time()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_staging(self, status: str = "pending", limit: int = 60) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM staging_sentences WHERE status = ? ORDER BY id ASC LIMIT ?", (status, limit)
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM staging_sentences ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "text": r["text"],
+                    "words": json.loads(r["words_json"] or "[]"),
+                    "scene": r["scene"],
+                    "end_reason": r["end_reason"],
+                    "hwnd": r["hwnd"],
+                    "window_title": r["window_title"],
+                    "status": r["status"],
+                    "note": r["note"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def count_pending_staging(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS c FROM staging_sentences WHERE status = 'pending'").fetchone()
+            return int(row["c"]) if row else 0
+
+    def mark_staging(self, ids: list[int], status: str, note: str = "") -> None:
+        if not ids:
+            return
+        with self._lock:
+            q = ",".join("?" for _ in ids)
+            self._conn.execute(
+                f"UPDATE staging_sentences SET status = ?, note = ? WHERE id IN ({q})",
+                [status, note, *ids],
+            )
+            self._conn.commit()
+        if status == "discarded":
+            self.inc_metric("staging_discarded", len(ids))
+
+    def clear_pending_staging(self) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE staging_sentences SET status = 'discarded', note = '手动清空' WHERE status = 'pending'")
+            self._conn.commit()
+
+    # ---------- Verified Sentences (Gold: only after AI denoise/stitch/dedup) ----------
+    def save_sentence(self, text: str, words: list[str], scene: str, source: str = "cleaned") -> None:
+        t = text.strip()
+        if not t or not words:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sentences (text, words_json, scene, source, created_at) VALUES (?, ?, ?, ?, ?)",
+                (t, json.dumps(words, ensure_ascii=False), scene, source, time.time()),
+            )
+            self._conn.commit()
+        self.inc_metric("sentences_recorded", 1)
+
+    def list_sentences(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM sentences ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "text": r["text"],
+                    "words": json.loads(r["words_json"] or "[]"),
+                    "scene": r["scene"],
+                    "source": r["source"] if "source" in r.keys() else "cleaned",
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    # ---------- Raw events ----------
+    def log_raw_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO raw_events (event_type, payload_json, created_at) VALUES (?, ?, ?)",
+                (event_type, json.dumps(payload, ensure_ascii=False), time.time()),
+            )
+            self._conn.commit()
+
+    def get_recent_raw_events(self, limit: int = 250) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM raw_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [
+                {"id": r["id"], "event_type": r["event_type"], "payload": json.loads(r["payload_json"] or "{}"), "created_at": r["created_at"]}
+                for r in rows
+            ]
+
+    # ---------- L4 Rules (2-char words) ----------
+    def upsert_l4_rule(
+        self, code: str, mode: str, word: str = "", confidence: float = 0.96, source: str = "user", reason: str = ""
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO l4_rules (code, mode, word, confidence, source, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (code.strip().lower(), mode, word.strip(), float(confidence), source, reason, time.time()),
+            )
+            self._conn.commit()
+
+    def delete_l4_rule(self, code: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM l4_rules WHERE code = ?", (code.strip().lower(),))
+            self._conn.commit()
+
+    def list_l4_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM l4_rules ORDER BY mode, updated_at DESC").fetchall()]
+
+    # ---------- L2 Rules (strictly 1-char single characters!) ----------
+    def upsert_l2_rule(
+        self,
+        prev_word: str,
+        trigger_code: str,
+        word: str,
+        confidence: float = 0.95,
+        status: str = "active",
+        source: str = "user",
+        reason: str = "",
+    ) -> bool:
+        w = word.strip()
+        tc = trigger_code.strip().lower()
+        pw = prev_word.strip()
+        if len(w) != 1 or len(tc) != 2 or not pw:
+            return False
+        rk = f"{pw}|{tc}"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO l2_rules
+                    (rule_key, prev_word, trigger_code, word, confidence, status, collisions, source, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(rule_key) DO UPDATE SET
+                    word = excluded.word,
+                    confidence = excluded.confidence,
+                    status = excluded.status,
+                    source = excluded.source,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (rk, pw, tc, w, float(confidence), status, source, reason, time.time()),
+            )
+            self._conn.commit()
+        return True
+
+    def downgrade_l2_rule(self, prev_word: str, trigger_code: str, reason: str = "碰撞已暂停") -> None:
+        rk = f"{prev_word.strip()}|{trigger_code.strip().lower()}"
+        with self._lock:
+            self._conn.execute(
+                "UPDATE l2_rules SET status = 'downgraded', collisions = collisions + 1, heal_streak = 0, reason = ?, updated_at = ? WHERE rule_key = ?",
+                (reason, time.time(), rk),
+            )
+            self._conn.commit()
+
+    def set_l2_status(self, rule_key: str, status: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE l2_rules SET status = ?, updated_at = ? WHERE rule_key = ?",
+                (status, time.time(), rule_key),
+            )
+            self._conn.commit()
+
+    def delete_l2_rule(self, rule_key: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM l2_rules WHERE rule_key = ?", (rule_key,))
+            self._conn.commit()
+
+    def list_l2_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM l2_rules ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- L6 / L8 Rules (non-decomposable 3-char / 4-char words) ----------
+    def upsert_l68_rule(
+        self, code: str, word: str, confidence: float = 0.96, source: str = "user", reason: str = ""
+    ) -> bool:
+        c = code.strip().lower()
+        w = word.strip()
+        if (len(w) == 3 and len(c) == 6) or (len(w) == 4 and len(c) == 8):
+            lvl = "L6" if len(w) == 3 else "L8"
+            with self._lock:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO l68_rules (code, level, word, confidence, source, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (c, lvl, w, float(confidence), source, reason, time.time()),
+                )
+                self._conn.commit()
+            return True
+        return False
+
+    def delete_l68_rule(self, code: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM l68_rules WHERE code = ?", (code.strip().lower(),))
+            self._conn.commit()
+
+    def list_l68_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM l68_rules ORDER BY level, updated_at DESC").fetchall()]
+
+    # ---------- Inactive / Unused Dictionary & Memory Pruning ----------
+    def preview_prune(self, inactive_days: int = 90) -> dict[str, Any]:
+        cutoff = time.time() - max(1, int(inactive_days)) * 86400
+        with self._lock:
+            stale_words = self._conn.execute(
+                "SELECT code, word, commits, last_seen FROM word_stats WHERE last_seen < ? AND commits <= 3 ORDER BY last_seen ASC LIMIT 200",
+                (cutoff,),
+            ).fetchall()
+            stale_edges = self._conn.execute(
+                "SELECT src, dst, edge_type, weight FROM graph_edges WHERE updated_at < ? AND weight < 1.0 ORDER BY weight ASC LIMIT 200",
+                (cutoff,),
+            ).fetchall()
+            stale_auto_l4 = self._conn.execute(
+                "SELECT code, word, source FROM l4_rules WHERE updated_at < ? AND mode = 'whitelist' AND source NOT IN ('user_locked', 'user', 'seed', 'user_approved')",
+                (cutoff,),
+            ).fetchall()
+            stale_auto_l68 = self._conn.execute(
+                "SELECT code, word, level FROM l68_rules WHERE updated_at < ? AND source NOT IN ('user_locked', 'user', 'seed', 'user_approved')",
+                (cutoff,),
+            ).fetchall()
+            old_logs = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM raw_events WHERE created_at < ?", (cutoff,)
+            ).fetchone()["c"]
+            old_stg = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM staging_sentences WHERE status != 'pending' AND created_at < ?", (cutoff,)
+            ).fetchone()["c"]
+            return {
+                "inactive_days": int(inactive_days),
+                "stale_words_count": len(stale_words),
+                "stale_edges_count": len(stale_edges),
+                "stale_auto_l4_count": len(stale_auto_l4),
+                "stale_auto_l68_count": len(stale_auto_l68),
+                "old_logs_count": int(old_logs),
+                "old_staging_count": int(old_stg),
+                "sample_words": [f"{r['word']}({r['code']})" for r in stale_words[:12]],
+                "sample_edges": [f"{r['src']}→{r['dst']}" for r in stale_edges[:10]],
+            }
+
+    def execute_prune(self, inactive_days: int = 90) -> dict[str, Any]:
+        cutoff = time.time() - max(1, int(inactive_days)) * 86400
+        with self._lock:
+            c1 = self._conn.execute("DELETE FROM word_stats WHERE last_seen < ? AND commits <= 3", (cutoff,)).rowcount
+            c2 = self._conn.execute("DELETE FROM graph_edges WHERE updated_at < ? AND weight < 1.0", (cutoff,)).rowcount
+            # Remove orphan graph nodes with no remaining edges
+            c3 = self._conn.execute(
+                """
+                DELETE FROM graph_nodes
+                WHERE node_type = 'word'
+                  AND updated_at < ?
+                  AND node_id NOT IN (SELECT src FROM graph_edges UNION SELECT dst FROM graph_edges)
+                """,
+                (cutoff,),
+            ).rowcount
+            c4 = self._conn.execute(
+                "DELETE FROM l4_rules WHERE updated_at < ? AND mode = 'whitelist' AND source NOT IN ('user_locked', 'user', 'seed', 'user_approved')",
+                (cutoff,),
+            ).rowcount
+            c5 = self._conn.execute(
+                "DELETE FROM l68_rules WHERE updated_at < ? AND source NOT IN ('user_locked', 'user', 'seed', 'user_approved')",
+                (cutoff,),
+            ).rowcount
+            c6 = self._conn.execute("DELETE FROM raw_events WHERE created_at < ?", (cutoff,)).rowcount
+            c7 = self._conn.execute(
+                "DELETE FROM staging_sentences WHERE status != 'pending' AND created_at < ?", (cutoff,)
+            ).rowcount
+            self._conn.commit()
+            self._conn.execute("VACUUM")
+            return {
+                "pruned_words": c1,
+                "pruned_edges": c2,
+                "pruned_orphan_nodes": c3,
+                "pruned_auto_l4": c4,
+                "pruned_auto_l68": c5,
+                "pruned_logs": c6,
+                "pruned_staging": c7,
+            }
+
+    def reset_all_learning(self, keep_ai_config: bool = True) -> dict[str, Any]:
+        """
+        True blank-slate reset: wipes ALL rules (including built-in seed words), stats,
+        feedback history, staging buffer, sentences, graph, typos, and logs to 0 rows.
+        Marks seed flags as done so restarting the daemon will NEVER re-inject demo seed words.
+        Preserves AI API/model settings when keep_ai_config=True.
+        """
+        with self._lock:
+            for tbl in (
+                "auto_commits",
+                "word_stats",
+                "staging_sentences",
+                "sentences",
+                "graph_nodes",
+                "graph_edges",
+                "raw_events",
+                "analysis_reports",
+                "l2_rules",
+                "l4_rules",
+                "l68_rules",
+                "typo_rules",
+                "metrics",
+            ):
+                self._conn.execute(f"DELETE FROM {tbl}")
+            if not keep_ai_config:
+                self._conn.execute("DELETE FROM settings")
+            for k, v in DEFAULT_SETTINGS.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)",
+                    (k, json.dumps(v, ensure_ascii=False)),
+                )
+            # Keep seed flags marked so restarts stay truly clean without re-seeding demo words
+            for flag in ("seeded_v3", "seeded_l68_v2"):
+                self._conn.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES (?, 1)", (flag,))
+            for mk in (
+                "keys_saved_l2",
+                "spaces_saved_l4",
+                "spaces_saved_l68",
+                "spaces_saved_push",
+                "no_number_selects",
+                "total_auto_commits",
+                "total_approves",
+                "total_rejects",
+                "sentences_recorded",
+                "staging_discarded",
+            ):
+                self._conn.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES (?, 0)", (mk,))
+            self._conn.commit()
+            try:
+                self._conn.execute("VACUUM")
+            except sqlite3.OperationalError:
+                pass
+        return {"ok": True, "keep_ai_config": keep_ai_config, "blank_slate": True}
+
+    # ---------- Typos ----------
+    def upsert_typo(
+        self,
+        wrong_code: str,
+        correct_code: str,
+        word: str,
+        confidence: float = 0.88,
+        auto_commit: bool = False,
+        enabled: bool = True,
+        source: str = "auto",
+        increment_occ: bool = True,
+    ) -> None:
+        wc, cc = wrong_code.strip().lower(), correct_code.strip().lower()
+        now = time.time()
+        with self._lock:
+            if increment_occ:
+                self._conn.execute(
+                    """
+                    INSERT INTO typo_rules (wrong_code, correct_code, word, occurrences, confidence, auto_commit, enabled, source, updated_at)
+                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+                    ON CONFLICT(wrong_code) DO UPDATE SET
+                        correct_code = CASE WHEN excluded.correct_code != '' THEN excluded.correct_code ELSE typo_rules.correct_code END,
+                        word = excluded.word,
+                        occurrences = typo_rules.occurrences + 1,
+                        confidence = MIN(0.99, MAX(typo_rules.confidence, excluded.confidence) + 0.03),
+                        updated_at = excluded.updated_at
+                    """,
+                    (wc, cc, word.strip(), float(confidence), int(auto_commit), int(enabled), source, now),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO typo_rules (wrong_code, correct_code, word, occurrences, confidence, auto_commit, enabled, source, updated_at)
+                    VALUES (?, ?, ?, COALESCE((SELECT occurrences FROM typo_rules WHERE wrong_code = ?), 1), ?, ?, ?, ?, ?)
+                    """,
+                    (wc, cc, word.strip(), wc, float(confidence), int(auto_commit), int(enabled), source, now),
+                )
+            self._conn.commit()
+
+    def delete_typo(self, wrong_code: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM typo_rules WHERE wrong_code = ?", (wrong_code.strip().lower(),))
+            self._conn.commit()
+
+    def list_typos(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM typo_rules ORDER BY enabled DESC, occurrences DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["auto_commit"] = bool(d["auto_commit"])
+                d["enabled"] = bool(d["enabled"])
+                out.append(d)
+            return out
+
+    # ---------- Graph Persistence ----------
+    def load_all_graph(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with self._lock:
+            nodes = [dict(r) for r in self._conn.execute("SELECT * FROM graph_nodes").fetchall()]
+            edges = [dict(r) for r in self._conn.execute("SELECT * FROM graph_edges ORDER BY weight DESC").fetchall()]
+            return nodes, edges
+
+    def upsert_graph_node(self, node_id: str, node_type: str = "word", code: str = "", delta_freq: int = 1) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO graph_nodes (node_id, node_type, code, freq, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    code = CASE WHEN excluded.code != '' THEN excluded.code ELSE graph_nodes.code END,
+                    freq = graph_nodes.freq + excluded.freq,
+                    updated_at = excluded.updated_at
+                """,
+                (node_id, node_type, code, max(1, delta_freq), time.time()),
+            )
+            self._conn.commit()
+
+    def upsert_graph_edge(self, src: str, dst: str, edge_type: str, delta_weight: float = 0.5) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO graph_edges (src, dst, edge_type, weight, hits, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(src, dst, edge_type) DO UPDATE SET
+                    weight = MAX(0.05, MIN(10.0, graph_edges.weight + excluded.weight)),
+                    hits = graph_edges.hits + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (src, dst, edge_type, max(0.05, delta_weight), time.time()),
+            )
+            self._conn.commit()
+
+    def delete_graph_edge(self, src: str, dst: str, edge_type: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM graph_edges WHERE src = ? AND dst = ? AND edge_type = ?", (src, dst, edge_type)
+            )
+            self._conn.commit()
+
+    # ---------- Auto-Commits & Feedback ----------
+    def record_auto_commit(
+        self,
+        event_id: str,
+        level: str,
+        trigger_code: str,
+        full_code: str,
+        committed: str,
+        candidates: list[str],
+        context_before: str,
+        sentence_before: str,
+        scene: str,
+        reason: str,
+        confidence: float,
+    ) -> None:
+        now = time.time()
+        stat_code = full_code or trigger_code
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO auto_commits
+                    (event_id, level, trigger_code, full_code, committed, candidates_json, context_before,
+                     sentence_before, scene, reason, confidence, verdict, feedback_source, corrected_to, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, ?)
+                """,
+                (
+                    event_id, level, trigger_code, full_code, committed,
+                    json.dumps(candidates, ensure_ascii=False), context_before,
+                    sentence_before, scene, reason, float(confidence), now, now,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO word_stats (code, word, commits, last_seen)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(code, word) DO UPDATE SET commits = commits + 1, last_seen = excluded.last_seen
+                """,
+                (stat_code, committed, now),
+            )
+            self._conn.commit()
+        self.inc_metric("total_auto_commits", 1)
+        if level == "L2":
+            self.inc_metric("keys_saved_l2", 1)
+        elif level in ("L6", "L8"):
+            self.inc_metric("spaces_saved_l68", 1)
+        else:
+            self.inc_metric("spaces_saved_l4", 1)
+
+    def mark_auto_commit_edited(self, event_id: str, feedback_source: str = "backspace") -> None:
+        """
+        Editorial backspace (user rephrasing a sentence, NOT an IME error):
+        Marks the commit neutrally as 'edited' with ZERO penalty to rules, word_stats, or PersonalGraph.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE auto_commits SET verdict = 'edited', feedback_source = ?, updated_at = ? WHERE event_id = ? AND verdict = 'pending'",
+                (feedback_source, time.time(), event_id),
+            )
+            self._conn.commit()
+
+    def apply_verdict(
+        self, event_id: str, verdict: str, feedback_source: str, corrected_to: str = ""
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM auto_commits WHERE event_id = ?", (event_id,)).fetchone()
+            if not row:
+                return None
+
+            prev_v = row["verdict"]
+            level, trig, full_c, committed, ctx = (
+                row["level"], row["trigger_code"], row["full_code"] or row["trigger_code"],
+                row["committed"], row["context_before"] or "",
+            )
+
+            self._conn.execute(
+                "UPDATE auto_commits SET verdict = ?, feedback_source = ?, corrected_to = ?, updated_at = ? WHERE event_id = ?",
+                (verdict, feedback_source, corrected_to, now, event_id),
+            )
+
+            if verdict == "approved" and prev_v != "approved":
+                heal_dec = 1 if prev_v in ("rejected", "blacklisted") else 0
+                self._conn.execute(
+                    """
+                    INSERT INTO word_stats (code, word, commits, auto_accepts, streak, last_seen)
+                    VALUES (?, ?, 1, 1, 1, ?)
+                    ON CONFLICT(code, word) DO UPDATE SET
+                        auto_accepts = auto_accepts + 1,
+                        streak = streak + 1,
+                        auto_rejects = MAX(0, auto_rejects - ?),
+                        last_seen = excluded.last_seen
+                    """,
+                    (full_c, committed, now, heal_dec),
+                )
+                if feedback_source == "dashboard":
+                    if level == "L2" and ctx and len(committed) == 1:
+                        self.upsert_l2_rule(ctx, trig, committed, 0.98, "active", "user_approved", "确认单字直出")
+                    elif len(full_c) == 4 and len(committed) == 2:
+                        self.upsert_l4_rule(full_c, "whitelist", committed, 0.99, "user_approved", "确认四键直出")
+                self._conn.commit()
+                self.inc_metric("total_approves", 1)
+
+            elif verdict in ("rejected", "blacklisted") and prev_v not in ("rejected", "blacklisted"):
+                self._conn.execute(
+                    """
+                    INSERT INTO word_stats (code, word, commits, auto_rejects, streak, last_seen)
+                    VALUES (?, ?, 1, 1, 0, ?)
+                    ON CONFLICT(code, word) DO UPDATE SET
+                        auto_rejects = auto_rejects + 1,
+                        streak = 0,
+                        last_seen = excluded.last_seen
+                    """,
+                    (full_c, committed, now),
+                )
+                if corrected_to and corrected_to != committed:
+                    self._conn.execute(
+                        """
+                        INSERT INTO word_stats (code, word, commits, non_top1, last_seen)
+                        VALUES (?, ?, 1, 1, ?)
+                        ON CONFLICT(code, word) DO UPDATE SET commits = commits + 1, non_top1 = non_top1 + 1, last_seen = excluded.last_seen
+                        """,
+                        (full_c, corrected_to, now),
+                    )
+                if level == "L2" and ctx:
+                    self.downgrade_l2_rule(ctx, trig, f"{feedback_source} 撤回暂停")
+                elif level in ("L6", "L8"):
+                    self._conn.execute("DELETE FROM l68_rules WHERE code = ? AND source != 'user_locked'", (full_c,))
+                    if verdict == "blacklisted":
+                        self.upsert_l4_rule(full_c, "blacklist", committed, 0.0, feedback_source, "禁止直出")
+                elif verdict == "blacklisted":
+                    self.upsert_l4_rule(full_c, "blacklist", committed, 0.0, feedback_source, "禁止直出")
+                else:
+                    existing = self._conn.execute("SELECT mode, source FROM l4_rules WHERE code = ?", (full_c,)).fetchone()
+                    if existing and existing["mode"] == "whitelist":
+                        if feedback_source == "dashboard" or existing["source"] != "user_locked":
+                            self._conn.execute("DELETE FROM l4_rules WHERE code = ?", (full_c,))
+                    if feedback_source == "dashboard" and corrected_to:
+                        self.upsert_l4_rule(full_c, "pin", corrected_to, 0.92, "dashboard_fix", "纠偏置顶")
+                self._conn.commit()
+                self.inc_metric("total_rejects", 1)
+            else:
+                if verdict == "blacklisted" and len(full_c) == 4:
+                    self.upsert_l4_rule(full_c, "blacklist", committed, 0.0, feedback_source, "禁止直出")
+                self._conn.commit()
+
+            updated = self._conn.execute("SELECT * FROM auto_commits WHERE event_id = ?", (event_id,)).fetchone()
+            return self._row_to_ac(updated)
+
+    @staticmethod
+    def _row_to_ac(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "event_id": r["event_id"],
+            "level": r["level"],
+            "trigger_code": r["trigger_code"],
+            "full_code": r["full_code"],
+            "committed": r["committed"],
+            "candidates": json.loads(r["candidates_json"] or "[]"),
+            "context_before": r["context_before"],
+            "sentence_before": r["sentence_before"],
+            "scene": r["scene"],
+            "reason": r["reason"],
+            "confidence": r["confidence"],
+            "verdict": r["verdict"],
+            "feedback_source": r["feedback_source"],
+            "corrected_to": r["corrected_to"],
+            "created_at": r["created_at"],
+        }
+
+    def list_auto_commits(self, limit: int = 80, verdict: str = "", level: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            clauses, params = [], []
+            if verdict:
+                clauses.append("verdict = ?")
+                params.append(verdict)
+            if level:
+                clauses.append("level = ?")
+                params.append(level)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(limit)
+            rows = self._conn.execute(
+                f"SELECT * FROM auto_commits {where} ORDER BY created_at DESC LIMIT ?", params
+            ).fetchall()
+            return [self._row_to_ac(r) for r in rows]
+
+    def record_normal_commit(
+        self,
+        code: str,
+        word: str,
+        selected_index: int = 0,
+        was_push: bool = False,
+        no_num: bool = False,
+        context_before: str = "",
+    ) -> bool:
+        """
+        Records a normal/pushed commit AND runs self-healing:
+        - Repeated clean commits of (code, word) build a streak and decay old accidental auto_rejects.
+        - 3 consecutive clean hits of a downgraded L2 rule (context_before|code -> word) automatically reactivate it!
+        Returns True if any rule auto-healed.
+        """
+        now = time.time()
+        healed = False
+        with self._lock:
+            # Competing homophones under the same code lose their consecutive streak
+            self._conn.execute(
+                "UPDATE word_stats SET streak = 0 WHERE code = ? AND word != ?",
+                (code, word),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO word_stats (code, word, commits, non_top1, streak, last_seen)
+                VALUES (?, ?, 1, ?, 1, ?)
+                ON CONFLICT(code, word) DO UPDATE SET
+                    commits = commits + 1,
+                    non_top1 = non_top1 + excluded.non_top1,
+                    streak = streak + 1,
+                    last_seen = excluded.last_seen
+                """,
+                (code, word, 0 if selected_index == 0 else 1, now),
+            )
+            ws = self._conn.execute(
+                "SELECT streak, auto_rejects FROM word_stats WHERE code = ? AND word = ?",
+                (code, word),
+            ).fetchone()
+            if ws and ws["auto_rejects"] > 0 and ws["streak"] >= 3 and (ws["streak"] % 3 == 0):
+                self._conn.execute(
+                    "UPDATE word_stats SET auto_rejects = MAX(0, auto_rejects - 1), last_seen = ? WHERE code = ? AND word = ?",
+                    (now, code, word),
+                )
+                healed = True
+
+            # Auto-heal a downgraded L2 rule after 3 clean consecutive commits of (prev_word, code, word)
+            if context_before and len(code) == 2 and len(word) == 1:
+                rk = f"{context_before.strip()}|{code.strip().lower()}"
+                l2 = self._conn.execute(
+                    "SELECT status, word, heal_streak FROM l2_rules WHERE rule_key = ?", (rk,)
+                ).fetchone()
+                if l2 and l2["status"] == "downgraded":
+                    if l2["word"] == word:
+                        nxt_heal = int(l2["heal_streak"] or 0) + 1
+                        if nxt_heal >= 3:
+                            self._conn.execute(
+                                "UPDATE l2_rules SET status = 'active', heal_streak = 0, reason = '连续命中自动恢复', updated_at = ? WHERE rule_key = ?",
+                                (now, rk),
+                            )
+                            healed = True
+                        else:
+                            self._conn.execute(
+                                "UPDATE l2_rules SET heal_streak = ?, updated_at = ? WHERE rule_key = ?",
+                                (nxt_heal, now, rk),
+                            )
+                    else:
+                        self._conn.execute("UPDATE l2_rules SET heal_streak = 0 WHERE rule_key = ?", (rk,))
+
+            self._conn.commit()
+        if was_push:
+            self.inc_metric("spaces_saved_push", 1)
+        if no_num:
+            self.inc_metric("no_number_selects", 1)
+        return healed
+
+    def get_all_word_stats(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM word_stats ORDER BY commits DESC").fetchall()]
+
+    def save_report(self, provider: str, summary: str, details: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO analysis_reports (provider, summary, details_json, created_at) VALUES (?, ?, ?, ?)",
+                (provider, summary, json.dumps(details, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+            return {"id": cur.lastrowid, "provider": provider, "summary": summary, "details": details, "created_at": now}
+
+    def list_reports(self, limit: int = 12) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM analysis_reports ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [
+                {"id": r["id"], "provider": r["provider"], "summary": r["summary"], "details": json.loads(r["details_json"] or "{}"), "created_at": r["created_at"]}
+                for r in rows
+            ]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

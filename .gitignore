@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Node / Frontend build dependencies
+web-src/node_modules/
+*.log
+
+# Local runtime & personal user data (never commit)
+*.db
+*.db-wal
+*.db-shm
+.zrm-flow/
+live_predictions.lua
+policy_data.lua
+events.jsonl
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

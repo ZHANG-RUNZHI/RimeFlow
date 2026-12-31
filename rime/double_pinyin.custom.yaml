@@ -1,0 +1,119 @@
+# 流韵 RimeFlow · 雾凇自然码双拼配置
+# 架构：雾凇全量大词库兜底 + 三组平翘舌模糊音(z=zh, c=ch, s=sh) + 二码单字 / 四码词条节奏 + v撤回锁标准四码
+
+patch:
+  schema/name: "流韵双拼"
+  schema/icon: "rimeflow_zh.ico"
+  schema/ascii_icon: "rimeflow_en.ico"
+
+  engine/processors:
+    - lua_processor@*select_character
+    - ascii_composer
+    - recognizer
+    - key_binder
+    - lua_processor@*zrm_flow_processor
+    - speller
+    - punctuator
+    - selector
+    - navigator
+    - express_editor
+
+  engine/translators:
+    - punct_translator
+    - script_translator
+    - lua_translator@*zrm_flow_translator
+    - lua_translator@*date_translator
+    - lua_translator@*lunar
+    - lua_translator@*uuid
+    - table_translator@custom_phrase
+    - table_translator@melt_eng
+    - table_translator@cn_en
+    - table_translator@radical_lookup
+    - lua_translator@*unicode
+    - lua_translator@*number_translator
+    - lua_translator@*calc_translator
+    - lua_translator@*force_gc
+
+  engine/filters:
+    - lua_filter@*corrector
+    - reverse_lookup_filter@radical_reverse_lookup
+    - lua_filter@*autocap_filter
+    - lua_filter@*pin_cand_filter
+    - lua_filter@*reduce_english_filter
+    - lua_filter@*zrm_flow_filter
+    - simplifier@emoji
+    - simplifier@traditionalize
+    - lua_filter@*search@radical_pinyin
+    - uniquifier
+
+  # 专注两字词 + 单字节奏，大词库兜底绝不缺词
+  translator/enable_word_completion: false
+  translator/max_sentences: 1
+
+  menu/page_size: 3
+  menu/alternative_select_labels: ["␣", "u", "i"]
+
+  # 自然码 + 三组平翘舌模糊音（解放声母位 v/i/u，韵母位 v/i/u 完整保留）
+  speller/algebra:
+    - erase/^xx$/
+    - xform/^zh/z/
+    - xform/^ch/c/
+    - xform/^sh/s/
+    - derive/^([jqxy])u$/$1v/
+    - derive/^([aoe])([ioun])$/$1$1$2/
+    - xform/^([aoe])(ng)?$/$1$1$2/
+    - xform/iu$/Ⓠ/
+    - xform/[iu]a$/Ⓦ/
+    - xform/[uv]an$/Ⓡ/
+    - xform/[uv]e$/Ⓣ/
+    - xform/ing$|uai$/Ⓨ/
+    - xform/uo$/Ⓞ/
+    - xform/[uv]n$/Ⓟ/
+    - xform/(.)i?ong$/$1Ⓢ/
+    - xform/[iu]ang$/Ⓓ/
+    - xform/(.)en$/$1Ⓕ/
+    - xform/(.)eng$/$1Ⓖ/
+    - xform/(.)ang$/$1Ⓗ/
+    - xform/ian$/Ⓜ/
+    - xform/(.)an$/$1Ⓙ/
+    - xform/iao$/Ⓒ/
+    - xform/(.)ao$/$1Ⓚ/
+    - xform/(.)ai$/$1Ⓛ/
+    - xform/(.)ei$/$1Ⓩ/
+    - xform/ie$/Ⓧ/
+    - xform/ui$/Ⓥ/
+    - xform/(.)ou$/$1Ⓑ/
+    - xform/in$/Ⓝ/
+    - xlit/ⓆⓌⓇⓉⓎⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyopsdfghmjcklzxvbn/
+    - abbrev/^([a-z]).$/$1/
+
+  pin_cand_filter:
+    - "d\t的"
+    - "w\t我"
+    - "l\t了"
+    - "s\t是"
+    - "b\t不"
+    - "z\t在"
+    - "t\t他 她 它"
+    - "a\t啊"
+    - "o\t哦"
+    - "n\t你"
+    - "y\t一"
+    - "g\t个"
+    - "j\t就"
+    - "h\t好"
+    - "m\t没"
+    - "r\t人"
+    - "wo\t我"
+    - "de\t的"
+    - "le\t了"
+    - "bu\t不"
+    - "si\t是"
+    - "zl\t在"
+    - "yb\t有"
+    - "ze\t这"
+    - "ta\t他 她 它"
+    - "ni\t你"
+
+  reduce_english_filter/mode: all
+  reduce_english_filter/idx: 3
