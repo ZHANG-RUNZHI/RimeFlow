@@ -628,6 +628,39 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.assertNotEqual(id1, id3)
         self.assertEqual(self.app.storage.count_pending_staging(), 2)
 
+    def test_top1_accuracy_metrics_and_active_l2_l68_mining(self) -> None:
+        # 1. Dinggong-only normal commits accurately track top1 vs non_top1 + transition_stats
+        self.app.storage.reset_all_learning(keep_ai_config=True)
+        self.app.storage.update_settings({"cloud_ai_enabled": False, "l2_auto_promote": True})
+        self.app.storage.record_normal_commit("suru", "输入", selected_index=0, was_push=True)
+        self.app.storage.record_normal_commit("fa", "法", selected_index=0, context_before="输入")
+        self.app.storage.record_normal_commit("suru", "输入", selected_index=0, was_push=False)
+        self.app.storage.record_normal_commit("fa", "法", selected_index=1, no_num=True, context_before="输入")
+        m = self.app.storage.get_metrics()
+        self.assertEqual(m["top1_commits"], 3)
+        self.assertEqual(m["non_top1_commits"], 1)
+        trans = self.app.storage.list_transition_stats(20)
+        self.assertTrue(any(t["prev_word"] == "输入" and t["code"] == "fa" and t["word"] == "法" and t["accepts"] == 2 for t in trans))
+
+        # 2. Local rule mining actively extracts L2 single-char & indivisible L6/L8 while blocking decomposable combos
+        self.app.storage.save_sentence("这套输入法还不错，是不是可以解决手机端做不到的问题", ["这套", "输入", "法", "还不", "错", "是不", "是", "可以", "解决", "手机", "端", "做", "不到", "的", "问题"], "chat", "local_cleaned")
+        self.app.storage.save_sentence("主要是一个知识图谱，他们的输入法用不习惯", ["主要", "是", "一个", "知识", "图谱", "他们", "的", "输入", "法", "用", "不", "习惯"], "chat", "local_cleaned")
+        self.app.storage.save_sentence("主要是能不能这样写", ["主要", "是", "能不", "能", "这样", "写"], "chat", "local_cleaned")
+        self.app.cloud_ai.run_analysis(apply_changes=True)
+
+        l2_map = {r["rule_key"]: r["word"] for r in self.app.storage.list_l2_rules()}
+        self.assertEqual(l2_map.get("输入|fa"), "法")
+        self.assertEqual(l2_map.get("主要|si"), "是")
+        # Broken fragment "是不" must NOT leak into L2 rules
+        self.assertNotIn("是不|si", l2_map)
+
+        l68_words = {r["word"] for r in self.app.storage.list_l68_rules()}
+        for expected in ("是不是", "能不能", "还不错", "做不到", "用不习惯"):
+            self.assertIn(expected, l68_words)
+        # Decomposable phrases must NEVER enter L6/L8!
+        for forbidden in ("知识图谱", "他们的", "输入法"):
+            self.assertNotIn(forbidden, l68_words)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

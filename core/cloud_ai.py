@@ -27,6 +27,34 @@ from core.storage import FlowStorage
 from core.zrm_codec import word_to_zrm_codes
 
 ZH_CHARS_RE = re.compile(r"[\u4e00-\u9fff]")
+ZH_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+ABA_NEG_RE = re.compile(r"([\u4e00-\u9fff])[不没]\1")
+ABAB_RE = re.compile(r"([\u4e00-\u9fff])([\u4e00-\u9fff])\1\2")
+AABB_RE = re.compile(r"([\u4e00-\u9fff])\1([\u4e00-\u9fff])\2")
+
+L2_GENERIC_PARTICLES = set("的了吗吧啊呢个着过在就都也还要会想说做用有出来去到上下里中后")
+L2_BAD_PREV_WORDS = {
+    "让他", "给他", "把你", "给我", "让你", "让我", "把他", "帮我", "帮你",
+    "对你", "跟我", "跟你", "那很", "你要", "在他", "在她", "在你", "在我",
+    "一个", "这个", "那个",
+}
+L2_PRONOUNS = {"我", "你", "他", "她", "它"}
+L2_PRONOUN_TAILS = {"的", "们", "就", "也", "会", "要", "想", "说", "在"}
+
+L68_BAD_TAILS = set("的了吗吧啊呢就都也我你他她它这那在和与")
+L68_BAD_NEG_HEADS = set("我你他她它这那也都就再又只才很太真挺")
+L68_COMPLEMENT_VERBS = set("做用找看听想来去跑打写记买吃睡懂猜搞弄解学差还受免走动开起回出进过干拿放")
+L68_COMPLEMENT_TAILS = {
+    "不到", "不了", "不起", "不住", "不动", "不出", "不开", "不下", "不上",
+    "不过", "不错", "不多", "不定", "不行", "不对", "不见", "习惯", "没有",
+}
+L68_KNOWN_INDIVISIBLE = (
+    "为什么", "怎么样", "怎么了", "怎么办", "没关系", "没办法", "不一定", "差不多",
+    "一下子", "一会儿", "基本上", "实际上", "大部分", "大多数", "事实上", "还不错",
+    "乱七八糟", "一塌糊涂", "不可思议", "莫名其妙", "理所当然", "顺理成章", "一模一样",
+    "用不习惯", "看不习惯", "听不习惯", "想不明白", "搞不明白", "说不清楚", "看不清楚",
+    "无论如何", "总而言之", "换句话说",
+)
 
 QWERTY_ADJ: dict[str, str] = {
     "q": "wa", "w": "qeas", "e": "wrds", "r": "etfd", "t": "rygf",
@@ -147,8 +175,155 @@ def _local_clean_staging(
     return clean, discarded
 
 
+def _mine_l2_candidates(
+    storage: FlowStorage,
+    pending_staging: list[dict[str, Any]],
+    existing_l2: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Mine recurring (prev_word, 2-code, 1-char) contextual single-char candidates from transitions + sentences."""
+    trans_counts: dict[tuple[str, str], tuple[int, str]] = {}
+    for row in storage.list_transition_stats(150):
+        pw = str(row.get("prev_word", "")).strip()
+        w = str(row.get("word", "")).strip()
+        c = str(row.get("code", "")).strip().lower()
+        if int(row.get("rejects") or 0) > 0 or len(w) != 1 or len(c) != 2:
+            continue
+        acc = int(row.get("accepts") or 0)
+        if acc > 0:
+            prev_acc, _ = trans_counts.get((pw, w), (0, c))
+            if acc > prev_acc:
+                trans_counts[(pw, w)] = (acc, c)
+
+    sent_counts: dict[tuple[str, str], int] = defaultdict(int)
+    corpus_lists: list[list[str]] = [s["words"] for s in storage.list_sentences(120)] + [
+        p["words"] for p in pending_staging
+    ]
+    for ws in corpus_lists:
+        for i in range(1, len(ws)):
+            pw, nw = str(ws[i - 1]).strip(), str(ws[i]).strip()
+            if len(nw) == 1 and ZH_ONLY_RE.fullmatch(nw) and ZH_ONLY_RE.fullmatch(pw):
+                sent_counts[(pw, nw)] += 1
+
+    all_pairs = set(trans_counts.keys()) | set(sent_counts.keys())
+    out: list[dict[str, Any]] = []
+    for pw, nw in all_pairs:
+        if len(nw) != 1 or not ZH_ONLY_RE.fullmatch(nw) or not ZH_ONLY_RE.fullmatch(pw):
+            continue
+        if pw.endswith(("不", "没")) or pw in L2_BAD_PREV_WORDS:
+            continue
+        if not (len(pw) == 2 or (pw in L2_PRONOUNS and nw in L2_PRONOUN_TAILS)):
+            continue
+        t_cnt, t_code = trans_counts.get((pw, nw), (0, ""))
+        s_cnt = sent_counts.get((pw, nw), 0)
+        cnt = max(t_cnt, s_cnt)
+        if cnt < 1:
+            continue
+        codes = [t_code] if len(t_code) == 2 else word_to_zrm_codes(nw, 1)
+        if not codes or len(codes[0]) != 2:
+            continue
+        tc = codes[0]
+        rk = f"{pw}|{tc}"
+        if rk in existing_l2:
+            continue
+        out.append(
+            {
+                "prev_word": pw,
+                "trigger_code": tc,
+                "word": nw,
+                "count": cnt,
+                "is_generic": nw in L2_GENERIC_PARTICLES,
+            }
+        )
+    out.sort(key=lambda x: (-x["count"], x["is_generic"], x["prev_word"]))
+    return out[:30]
+
+
+def _mine_l68_candidates(
+    storage: FlowStorage,
+    pending_staging: list[dict[str, Any]],
+    existing_l68: dict[str, dict[str, Any]],
+    blacklist: set[str],
+) -> list[dict[str, Any]]:
+    """Mine strictly non-decomposable 3/4-char candidates from word_stats + fragmented sentences."""
+    cand_map: dict[str, dict[str, Any]] = {}
+
+    def add_cand(word: str, kind: str, broken_split: bool = False, weight: int = 1) -> None:
+        if len(word) not in (3, 4) or not ZH_ONLY_RE.fullmatch(word):
+            return
+        if word[-1] in L68_BAD_TAILS and word not in L68_KNOWN_INDIVISIBLE:
+            return
+        codes = word_to_zrm_codes(word, 1)
+        expected_len = 6 if len(word) == 3 else 8
+        if not codes or len(codes[0]) != expected_len:
+            return
+        code = codes[0]
+        if code in existing_l68 or code in blacklist:
+            return
+        cur = cand_map.get(word)
+        if not cur:
+            cand_map[word] = {
+                "code": code,
+                "word": word,
+                "kind": kind,
+                "count": weight,
+                "broken_split": broken_split,
+            }
+        else:
+            cur["count"] += weight
+            cur["broken_split"] = bool(cur["broken_split"] or broken_split)
+            if kind in ("aba_neg", "known_indivisible"):
+                cur["kind"] = kind
+
+    for r in storage.get_all_word_stats():
+        w = str(r.get("word", "")).strip()
+        if len(w) in (3, 4) and ZH_ONLY_RE.fullmatch(w) and int(r.get("commits") or 0) >= 2 and int(r.get("auto_rejects") or 0) == 0:
+            add_cand(w, "direct_typed", broken_split=False, weight=int(r["commits"]))
+
+    docs = [{"text": s["text"], "words": s["words"]} for s in storage.list_sentences(120)] + [
+        {"text": p["text"], "words": p["words"]} for p in pending_staging
+    ]
+    for doc in docs:
+        text = str(doc.get("text", ""))
+        words = [str(w).strip() for w in (doc.get("words") or []) if str(w).strip()]
+        word_set = set(words)
+
+        for m in ABA_NEG_RE.finditer(text):
+            w = m.group(0)
+            add_cand(w, "aba_neg", broken_split=(w not in word_set))
+
+        for phrase in L68_KNOWN_INDIVISIBLE:
+            if phrase in text:
+                add_cand(phrase, "known_indivisible", broken_split=(phrase not in word_set))
+
+        for m in ABAB_RE.finditer(text):
+            if m.group(1) != m.group(2):
+                add_cand(m.group(0), "redup_4", broken_split=(m.group(0) not in word_set))
+        for m in AABB_RE.finditer(text):
+            if m.group(1) != m.group(2):
+                add_cand(m.group(0), "redup_4", broken_split=(m.group(0) not in word_set))
+
+        for i in range(len(words) - 1):
+            w1, w2 = words[i], words[i + 1]
+            # Broken 2+1 negative complement (e.g. ["还不", "错"] -> "还不错", ["差不", "多"] -> "差不多")
+            if len(w1) == 2 and len(w2) == 1 and w1[1] in ("不", "没") and ZH_ONLY_RE.fullmatch(w1 + w2):
+                if w1[0] not in L68_BAD_NEG_HEADS and (w2 not in L68_BAD_TAILS or (w2 == "了" and w1[1] == "不")):
+                    if w1[0] != w2:  # A不A already handled as aba_neg
+                        add_cand(w1 + w2, "broken_neg_3", broken_split=True)
+            # Broken 1+2 negative complement (e.g. ["做", "不到"] -> "做不到", ["找", "不到"] -> "找不到")
+            elif len(w1) == 1 and len(w2) == 2 and w1 in L68_COMPLEMENT_VERBS and w2 in L68_COMPLEMENT_TAILS:
+                if w1 != w2[1]:  # A没A already handled as aba_neg
+                    add_cand(w1 + w2, "broken_neg_3", broken_split=True)
+
+    out = list(cand_map.values())
+    out.sort(key=lambda x: (-x["count"], not x["broken_split"], x["word"]))
+    return out[:25]
+
+
 def build_analysis_payload(storage: FlowStorage, graph: PersonalGraph) -> dict[str, Any]:
     existing_l4 = {r["code"]: r for r in storage.list_l4_rules()}
+    existing_l2 = {r["rule_key"]: r for r in storage.list_l2_rules()}
+    existing_l68 = {r["code"]: r for r in storage.list_l68_rules()}
+    blacklist = {c for c, r in existing_l4.items() if r.get("mode") == "blacklist"}
     pending_staging = storage.list_staging(status="pending", limit=40)
 
     staging_digest = []
@@ -172,6 +347,8 @@ def build_analysis_payload(storage: FlowStorage, graph: PersonalGraph) -> dict[s
         for r in storage.get_all_word_stats()
         if len(r["code"]) == 4 and len(r["word"]) == 2 and r["commits"] >= 2 and r["code"] not in existing_l4
     ][:25]
+    l2_candidates = _mine_l2_candidates(storage, pending_staging, existing_l2)
+    l68_candidates = _mine_l68_candidates(storage, pending_staging, existing_l68, blacklist)
     rejections = [
         {
             "level": a["level"],
@@ -195,6 +372,8 @@ def build_analysis_payload(storage: FlowStorage, graph: PersonalGraph) -> dict[s
     return {
         "pending_staging": staging_digest,
         "frequent_4code_words": freq_words,
+        "l2_candidates": l2_candidates,
+        "l68_candidates": l68_candidates,
         "recent_rejections": rejections,
         "typo_pairs": [{"wrong_code": a, "correct_code": b, "word": c, "count": n} for (a, b, c), n in typo_pairs.items()][:12],
         "top_graph_edges": graph.snapshot_for_ui(max_edges=25)["edges"],
@@ -267,8 +446,12 @@ class CloudHabitAnalyzer:
         )
 
     def _local_rule_pass(self, payload: dict[str, Any], apply_changes: bool) -> dict[str, Any]:
+        st = self.storage.get_settings()
+        auto_l2 = bool(st.get("l2_auto_promote", False))
         existing_l4 = {r["code"]: r for r in self.storage.list_l4_rules()}
-        promoted_l4, demoted, typos = [], [], []
+        existing_l2 = {r["rule_key"]: r for r in self.storage.list_l2_rules()}
+        existing_l68 = {r["code"]: r for r in self.storage.list_l68_rules()}
+        promoted_l4, promoted_l2, promoted_l68, demoted, typos = [], [], [], [], []
 
         for item in payload["frequent_4code_words"]:
             if item["commits"] >= 4 and item["rejects"] == 0 and item["code"] not in existing_l4:
@@ -277,6 +460,42 @@ class CloudHabitAnalyzer:
                     self.storage.upsert_l4_rule(
                         item["code"], "whitelist", item["word"], min(0.98, 0.90 + 0.015 * item["commits"]), "stats", "高频无否决"
                     )
+
+        # Active local L2 single-char contextual rule mining
+        for item in payload.get("l2_candidates") or []:
+            pw, tc, w = item["prev_word"], item["trigger_code"], item["word"]
+            cnt = int(item.get("count", 0))
+            min_cnt = 3 if item.get("is_generic") else 2
+            rk = f"{pw}|{tc}"
+            if cnt >= min_cnt and rk not in existing_l2 and existing_l4.get(tc, {}).get("mode") != "blacklist":
+                promoted_l2.append(item)
+                if apply_changes:
+                    self.storage.upsert_l2_rule(
+                        pw,
+                        tc,
+                        w,
+                        min(0.97, 0.90 + 0.02 * cnt),
+                        "active" if auto_l2 else "pending",
+                        "stats",
+                        f"高频尾字搭配 ({cnt}次)",
+                    )
+
+        # Active local L6/L8 non-decomposable 3/4-char fixed word mining
+        for item in payload.get("l68_candidates") or []:
+            code, w, kind = item["code"], item["word"], item.get("kind", "")
+            cnt = int(item.get("count", 0))
+            broken = bool(item.get("broken_split"))
+            if code in existing_l68 or existing_l4.get(code, {}).get("mode") == "blacklist":
+                continue
+            qualify = (
+                (kind in ("aba_neg", "broken_neg_3", "known_indivisible") and (cnt >= 2 or broken))
+                or (kind in ("redup_4", "direct_typed") and cnt >= 2)
+            )
+            if qualify:
+                promoted_l68.append(item)
+                if apply_changes:
+                    reason = "不可拆固定词（切分修复）" if broken else "高频不可拆固定词"
+                    self.storage.upsert_l68_rule(code, w, 0.95, "stats", reason)
 
         rej_cnt: dict[str, int] = defaultdict(int)
         for r in payload["recent_rejections"]:
@@ -293,24 +512,41 @@ class CloudHabitAnalyzer:
             if apply_changes:
                 self.storage.upsert_typo(tp["wrong_code"], tp["correct_code"], tp["word"], 0.88, False, True, "learned", False)
 
-        summary = f" 规则更新：新晋 L4 {len(promoted_l4)} 个，拉黑 {len(demoted)} 个，纠错 {len(typos)} 条。" if (promoted_l4 or demoted or typos) else ""
-        return {"summary": summary, "promoted_l4": promoted_l4, "demoted": demoted, "typos": typos}
+        parts = []
+        if promoted_l4:
+            parts.append(f"L4 {len(promoted_l4)} 个")
+        if promoted_l2:
+            parts.append(f"二码单字 {len(promoted_l2)} 个")
+        if promoted_l68:
+            parts.append(f"三四字词 {len(promoted_l68)} 个")
+        if demoted:
+            parts.append(f"屏蔽 {len(demoted)} 个")
+        if typos:
+            parts.append(f"纠错 {len(typos)} 条")
+        summary = f" 规则更新：{'、'.join(parts)}。" if parts else ""
+        return {
+            "summary": summary,
+            "promoted_l4": promoted_l4,
+            "promoted_l2": promoted_l2,
+            "promoted_l68": promoted_l68,
+            "demoted": demoted,
+            "typos": typos,
+        }
 
     def _call_cloud(self, base_url: str, api_key: str, model: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         url = f"{base_url.strip().rstrip('/')}/chat/completions"
         prompt = (
             "你是自然码双拼（含 z=zh, c=ch, s=sh 三模糊音）中转区数据清洗与知识图谱构建引擎。\n"
             "严格规则：\n"
-            "- L2（2键）只能是单字（len=1），可用于高频尾单字（如 输入+fa->法、数据+ku->库、我+de->的）；\n"
+            "- L2（2键）只能是单字（len=1），请重点结合 l2_candidates 与句子积极提炼高频上下文尾单字（如 输入+fa->法、手机+dr->端、主要+si->是、定制+hw->化、我+de->的）；\n"
             "- L4（4键）只能是两字词（len=2）；\n"
-            "- L6（6键三字）与 L8（8键四字）严格约束：绝不允许收录「可以自然拆成两个独立词」的组合！"
-            "例如「知识图谱」（=知识+图谱）、「他们的」（=他们+的）、「输入法」（=输入+法，应走 L4+L2单字）一律禁止放入 promote_l68；"
-            "只收录前两字不成词或固定不可拆的三字/四字整体词（如 为什么、没关系、没办法、乱七八糟、一塌糊涂）。\n"
+            "- L6（6键三字）与 L8（8键四字）请结合 l68_candidates 与句子积极提炼「不可拆分的固定三/四字词」（如 是不是、能不能、有没有、还不错、做不到、为什么、差不多、用不习惯、乱七八糟、哔哩哔哩），"
+            "但绝不允许收录「可以自然拆成两个独立词」的组合：例如「知识图谱」（=知识+图谱）、「他们的」（=他们+的）、「输入法」（=输入+法，应放入 promote_l2_single）一律禁止放入 promote_l68。\n"
             "请处理 pending_staging（中转区原始片段，含 gap_sec 间隔与 end_reason）：\n"
             "1. 若相邻片段因切屏(window_switch)/停顿(idle)导致一句话断成两半，请拼合还原为完整句放入 clean_sentences，并把其中的 words 重新切分为干净完整的真实词条（修复类似 是不+是、也应+该、打的 这类打字切碎残片）；\n"
             "2. 对废话残片、重复刷屏、测试乱码放入 discard_ids，绝不入库；\n"
             "3. graph_edges 只提炼真正有语义关联的「实义两字概念词或常用英文词」（如 自动→上屏、显示→习惯、默认→候选、代码→bug），严禁把单字（的/我/了/就/个）或虚词停用词（就是/这个/但是/没有/时候/有点/一样）写入图谱；\n"
-            "4. 仅基于清洗后的完整高质量句子，提炼无歧义 L4 两字词、L2 单字规则、不可拆 L6/L8 词与专业词。\n"
+            "4. 综合 pending_staging、frequent_4code_words、l2_candidates、l68_candidates，积极产出 promote_l4、promote_l2_single、promote_l68 与 domain_terms。\n"
             "只返回严格合法 JSON（无 Markdown 代码块）：\n"
             "{\n"
             '  "summary": "简短中文清洗与分析总结",\n'
@@ -343,7 +579,7 @@ class CloudHabitAnalyzer:
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 content = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"].strip()
                 if content.startswith("```"):
                     content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()

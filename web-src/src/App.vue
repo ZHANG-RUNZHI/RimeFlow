@@ -151,7 +151,7 @@
 
             <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
               <a-statistic
-                title="上屏准确率"
+                :title="accuracyTitle"
                 :value="accuracyNum"
                 :precision="1"
                 placeholder="--"
@@ -159,9 +159,7 @@
               >
                 <template v-if="accuracyNum !== undefined" #suffix>%</template>
               </a-statistic>
-              <div class="kpi-sub">
-                确认 {{ metrics.total_approves || 0 }} · 纠正 {{ metrics.total_rejects || 0 }}
-              </div>
+              <div class="kpi-sub">{{ accuracySub }}</div>
             </a-card>
 
             <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
@@ -1426,10 +1424,42 @@ const totalSavedKeys = computed(() => {
   return (m.keys_saved_l2 || 0) + (m.spaces_saved_l4 || 0) + (m.spaces_saved_l68 || 0) + (m.spaces_saved_push || 0);
 });
 
-const accuracyNum = computed(() => {
+const isDinggongOnly = computed(() => {
+  const st = state.value.settings || form;
+  return !st.l4_auto_commit && !st.l2_auto_commit && !st.l68_auto_commit;
+});
+
+const useAutoAccuracy = computed(() => {
   const a = metrics.value.total_approves || 0;
   const r = metrics.value.total_rejects || 0;
-  return a + r > 0 ? Number(((a / (a + r)) * 100).toFixed(1)) : undefined;
+  return !isDinggongOnly.value && a + r > 0;
+});
+
+const accuracyTitle = computed(() => (useAutoAccuracy.value ? "上屏准确率" : "首选命中率"));
+
+const accuracyNum = computed(() => {
+  if (useAutoAccuracy.value) {
+    const a = metrics.value.total_approves || 0;
+    const r = metrics.value.total_rejects || 0;
+    return Number(((a / (a + r)) * 100).toFixed(1));
+  }
+  const t1 = metrics.value.top1_commits || 0;
+  const nt1 = metrics.value.non_top1_commits || 0;
+  return t1 + nt1 > 0 ? Number(((t1 / (t1 + nt1)) * 100).toFixed(1)) : undefined;
+});
+
+const accuracySub = computed(() => {
+  if (useAutoAccuracy.value) {
+    const a = metrics.value.total_approves || 0;
+    const r = metrics.value.total_rejects || 0;
+    const t1 = metrics.value.top1_commits || 0;
+    const nt1 = metrics.value.non_top1_commits || 0;
+    const topStr = t1 + nt1 > 0 ? ` · 首选 ${((t1 / (t1 + nt1)) * 100).toFixed(1)}%` : "";
+    return `确认 ${a} · 纠正 ${r}${topStr}`;
+  }
+  const t1 = metrics.value.top1_commits || 0;
+  const nt1 = metrics.value.non_top1_commits || 0;
+  return `首选 ${t1} · 改选 ${nt1}`;
 });
 
 const modelOptions = computed(() => {

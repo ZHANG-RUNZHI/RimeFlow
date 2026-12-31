@@ -175,6 +175,16 @@ class FlowStorage:
                     PRIMARY KEY (code, word)
                 );
 
+                CREATE TABLE IF NOT EXISTS transition_stats (
+                    prev_word TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    word TEXT NOT NULL,
+                    accepts INTEGER DEFAULT 0,
+                    rejects INTEGER DEFAULT 0,
+                    last_seen REAL NOT NULL,
+                    PRIMARY KEY (prev_word, code, word)
+                );
+
                 CREATE TABLE IF NOT EXISTS staging_sentences (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     text TEXT NOT NULL,
@@ -313,10 +323,23 @@ class FlowStorage:
                 "total_auto_commits",
                 "total_approves",
                 "total_rejects",
+                "top1_commits",
+                "non_top1_commits",
                 "sentences_recorded",
                 "staging_discarded",
             ):
                 cur.execute("INSERT OR IGNORE INTO metrics (key, val) VALUES (?, 0)", (mk,))
+            if not cur.execute("SELECT val FROM metrics WHERE key = 'backfilled_top1_v1'").fetchone():
+                m_t1 = cur.execute("SELECT val FROM metrics WHERE key = 'top1_commits'").fetchone()
+                m_nt1 = cur.execute("SELECT val FROM metrics WHERE key = 'non_top1_commits'").fetchone()
+                if (not m_t1 or int(m_t1["val"]) == 0) and (not m_nt1 or int(m_nt1["val"]) == 0):
+                    agg = cur.execute(
+                        "SELECT COALESCE(SUM(MAX(0, commits - non_top1)), 0) AS t1, COALESCE(SUM(non_top1), 0) AS nt1 FROM word_stats"
+                    ).fetchone()
+                    if agg and (int(agg["t1"]) > 0 or int(agg["nt1"]) > 0):
+                        cur.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES ('top1_commits', ?)", (int(agg["t1"]),))
+                        cur.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES ('non_top1_commits', ?)", (int(agg["nt1"]),))
+                cur.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES ('backfilled_top1_v1', 1)")
             self._conn.commit()
 
     # ---------- Settings ----------
@@ -681,6 +704,7 @@ class FlowStorage:
             for tbl in (
                 "auto_commits",
                 "word_stats",
+                "transition_stats",
                 "staging_sentences",
                 "sentences",
                 "graph_nodes",
@@ -703,7 +727,7 @@ class FlowStorage:
                     (k, json.dumps(v, ensure_ascii=False)),
                 )
             # Keep seed flags marked so restarts stay truly clean without re-seeding demo words
-            for flag in ("seeded_v3", "seeded_l68_v2"):
+            for flag in ("seeded_v3", "seeded_l68_v2", "backfilled_top1_v1"):
                 self._conn.execute("INSERT OR REPLACE INTO metrics (key, val) VALUES (?, 1)", (flag,))
             for mk in (
                 "keys_saved_l2",
@@ -714,6 +738,8 @@ class FlowStorage:
                 "total_auto_commits",
                 "total_approves",
                 "total_rejects",
+                "top1_commits",
+                "non_top1_commits",
                 "sentences_recorded",
                 "staging_discarded",
             ):
@@ -1104,9 +1130,22 @@ class FlowStorage:
                 )
                 healed = True
 
-            # Auto-heal a downgraded L2 rule after 3 clean consecutive commits of (prev_word, code, word)
+            # Record 2-code single-char contextual transition & auto-heal downgraded L2 rules
             if context_before and len(code) == 2 and len(word) == 1:
-                rk = f"{context_before.strip()}|{code.strip().lower()}"
+                pw = context_before.strip()
+                lc = code.strip().lower()
+                if pw:
+                    self._conn.execute(
+                        """
+                        INSERT INTO transition_stats (prev_word, code, word, accepts, rejects, last_seen)
+                        VALUES (?, ?, ?, 1, 0, ?)
+                        ON CONFLICT(prev_word, code, word) DO UPDATE SET
+                            accepts = accepts + 1,
+                            last_seen = excluded.last_seen
+                        """,
+                        (pw, lc, word, now),
+                    )
+                rk = f"{pw}|{lc}"
                 l2 = self._conn.execute(
                     "SELECT status, word, heal_streak FROM l2_rules WHERE rule_key = ?", (rk,)
                 ).fetchone()
@@ -1128,11 +1167,23 @@ class FlowStorage:
                         self._conn.execute("UPDATE l2_rules SET heal_streak = 0 WHERE rule_key = ?", (rk,))
 
             self._conn.commit()
+        if selected_index == 0:
+            self.inc_metric("top1_commits", 1)
+        else:
+            self.inc_metric("non_top1_commits", 1)
         if was_push:
             self.inc_metric("spaces_saved_push", 1)
         if no_num:
             self.inc_metric("no_number_selects", 1)
         return healed
+
+    def list_transition_stats(self, limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM transition_stats ORDER BY accepts DESC, last_seen DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_all_word_stats(self) -> list[dict[str, Any]]:
         with self._lock:

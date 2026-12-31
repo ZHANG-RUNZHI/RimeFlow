@@ -172,12 +172,15 @@ function M.func(input, env)
         end
     end
 
-    -- 2. 上文高频尾单字规则置顶
+    -- 2. 上文高频尾单字规则置顶 & 三四字固定词置顶
     if not target_word and #code == 2 and type(policy.l2_rules) == "table" then
         local prev = state.last_committed_word or ""
         if prev ~= "" and type(policy.l2_rules[prev .. "|" .. code]) == "table" then
             target_word = policy.l2_rules[prev .. "|" .. code].word
         end
+    end
+    if not target_word and (#code == 6 or #code == 8) and type(policy.l68_rules) == "table" and type(policy.l68_rules[code]) == "table" then
+        target_word = policy.l68_rules[code].word
     end
 
     -- 3. 个人显式置顶 / 专业词 / 常用英文习惯
