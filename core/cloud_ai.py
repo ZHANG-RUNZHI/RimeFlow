@@ -32,11 +32,14 @@ ABA_NEG_RE = re.compile(r"([\u4e00-\u9fff])[不没]\1")
 ABAB_RE = re.compile(r"([\u4e00-\u9fff])([\u4e00-\u9fff])\1\2")
 AABB_RE = re.compile(r"([\u4e00-\u9fff])\1([\u4e00-\u9fff])\2")
 
-L2_GENERIC_PARTICLES = set("的了吗吧啊呢个着过在就都也还要会想说做用有出来去到上下里中后")
+L2_GENERIC_PARTICLES = set(
+    "的了吗吧啊呢个着过在就都也还要会想说做用有出来去到上下里中后"
+    "我你他她它让把给跟被向往从对和与或但而很真太挺多小大好一二三四五六七八九十是"
+)
 L2_BAD_PREV_WORDS = {
     "让他", "给他", "把你", "给我", "让你", "让我", "把他", "帮我", "帮你",
     "对你", "跟我", "跟你", "那很", "你要", "在他", "在她", "在你", "在我",
-    "一个", "这个", "那个",
+    "一个", "这个", "那个", "用了", "做了", "写了", "打了", "看了", "说了",
 }
 L2_PRONOUNS = {"我", "你", "他", "她", "它"}
 L2_PRONOUN_TAILS = {"的", "们", "就", "也", "会", "要", "想", "说", "在"}
@@ -175,12 +178,11 @@ def _local_clean_staging(
     return clean, discarded
 
 
-def _mine_l2_candidates(
+def _count_l2_pair_occurrences(
     storage: FlowStorage,
     pending_staging: list[dict[str, Any]],
-    existing_l2: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Mine recurring (prev_word, 2-code, 1-char) contextual single-char candidates from transitions + sentences."""
+) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], str]]:
+    """Aggregate real observed frequencies of (prev_word, single_char) across transition_stats + sentences."""
     trans_counts: dict[tuple[str, str], tuple[int, str]] = {}
     for row in storage.list_transition_stats(150):
         pw = str(row.get("prev_word", "")).strip()
@@ -204,20 +206,37 @@ def _mine_l2_candidates(
             if len(nw) == 1 and ZH_ONLY_RE.fullmatch(nw) and ZH_ONLY_RE.fullmatch(pw):
                 sent_counts[(pw, nw)] += 1
 
-    all_pairs = set(trans_counts.keys()) | set(sent_counts.keys())
+    counts: dict[tuple[str, str], int] = {}
+    codes_map: dict[tuple[str, str], str] = {}
+    for pair in set(trans_counts.keys()) | set(sent_counts.keys()):
+        t_cnt, t_code = trans_counts.get(pair, (0, ""))
+        counts[pair] = max(t_cnt, sent_counts.get(pair, 0))
+        if t_code:
+            codes_map[pair] = t_code
+    return counts, codes_map
+
+
+def _mine_l2_candidates(
+    storage: FlowStorage,
+    pending_staging: list[dict[str, Any]],
+    existing_l2: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Mine strictly recurring (count >= 2, generic >= 3) contextual single-char candidates."""
+    counts, codes_map = _count_l2_pair_occurrences(storage, pending_staging)
     out: list[dict[str, Any]] = []
-    for pw, nw in all_pairs:
+    for (pw, nw), cnt in counts.items():
         if len(nw) != 1 or not ZH_ONLY_RE.fullmatch(nw) or not ZH_ONLY_RE.fullmatch(pw):
             continue
         if pw.endswith(("不", "没")) or pw in L2_BAD_PREV_WORDS:
             continue
         if not (len(pw) == 2 or (pw in L2_PRONOUNS and nw in L2_PRONOUN_TAILS)):
             continue
-        t_cnt, t_code = trans_counts.get((pw, nw), (0, ""))
-        s_cnt = sent_counts.get((pw, nw), 0)
-        cnt = max(t_cnt, s_cnt)
-        if cnt < 1:
+        is_generic = nw in L2_GENERIC_PARTICLES
+        # Hard frequency floor: never feed 1-time flukes (like "用户+日") to Cloud AI or local pass!
+        min_needed = 3 if is_generic else 2
+        if cnt < min_needed:
             continue
+        t_code = codes_map.get((pw, nw), "")
         codes = [t_code] if len(t_code) == 2 else word_to_zrm_codes(nw, 1)
         if not codes or len(codes[0]) != 2:
             continue
@@ -231,11 +250,11 @@ def _mine_l2_candidates(
                 "trigger_code": tc,
                 "word": nw,
                 "count": cnt,
-                "is_generic": nw in L2_GENERIC_PARTICLES,
+                "is_generic": is_generic,
             }
         )
     out.sort(key=lambda x: (-x["count"], x["is_generic"], x["prev_word"]))
-    return out[:30]
+    return out[:15]
 
 
 def _mine_l68_candidates(
@@ -295,9 +314,6 @@ def _mine_l68_candidates(
             if phrase in text:
                 add_cand(phrase, "known_indivisible", broken_split=(phrase not in word_set))
 
-        for m in ABAB_RE.finditer(text):
-            if m.group(1) != m.group(2):
-                add_cand(m.group(0), "redup_4", broken_split=(m.group(0) not in word_set))
         for m in AABB_RE.finditer(text):
             if m.group(1) != m.group(2):
                 add_cand(m.group(0), "redup_4", broken_split=(m.group(0) not in word_set))
@@ -314,9 +330,15 @@ def _mine_l68_candidates(
                 if w1 != w2[1]:  # A没A already handled as aba_neg
                     add_cand(w1 + w2, "broken_neg_3", broken_split=True)
 
-    out = list(cand_map.values())
-    out.sort(key=lambda x: (-x["count"], not x["broken_split"], x["word"]))
-    return out[:25]
+    # Filter out low-confidence one-offs before feeding Cloud AI
+    filtered = [
+        c
+        for c in cand_map.values()
+        if c["count"] >= 2
+        or (c["broken_split"] and c["kind"] in ("aba_neg", "known_indivisible", "broken_neg_3"))
+    ]
+    filtered.sort(key=lambda x: (-x["count"], not x["broken_split"], x["word"]))
+    return filtered[:15]
 
 
 def build_analysis_payload(storage: FlowStorage, graph: PersonalGraph) -> dict[str, Any]:
@@ -537,16 +559,17 @@ class CloudHabitAnalyzer:
         url = f"{base_url.strip().rstrip('/')}/chat/completions"
         prompt = (
             "你是自然码双拼（含 z=zh, c=ch, s=sh 三模糊音）中转区数据清洗与知识图谱构建引擎。\n"
-            "严格规则：\n"
-            "- L2（2键）只能是单字（len=1），请重点结合 l2_candidates 与句子积极提炼高频上下文尾单字（如 输入+fa->法、手机+dr->端、主要+si->是、定制+hw->化、我+de->的）；\n"
+            "严格规则（宁缺毋滥，宁可留空也绝不收录低频凑数词）：\n"
+            "- L2（2键）只能是单字（len=1），**只收录高频且真正构成固定三字构词或强固定搭配的尾单字**（如 输入+fa->法、准确+lv->率、自然+ma->码、手机+dr->端、主要+si->是）；"
+            "严禁收录只出现 1 次的普通句子相邻词（如 用户+日、直接+推、方便+你、按键+少、扩展+成、用了+一），也严禁收录漏字残片（如「用户日常」漏打成「用户日」）；若本批没有真正够格的，promote_l2_single 直接返回 []！\n"
             "- L4（4键）只能是两字词（len=2）；\n"
-            "- L6（6键三字）与 L8（8键四字）请结合 l68_candidates 与句子积极提炼「不可拆分的固定三/四字词」（如 是不是、能不能、有没有、还不错、做不到、为什么、差不多、用不习惯、乱七八糟、哔哩哔哩），"
-            "但绝不允许收录「可以自然拆成两个独立词」的组合：例如「知识图谱」（=知识+图谱）、「他们的」（=他们+的）、「输入法」（=输入+法，应放入 promote_l2_single）一律禁止放入 promote_l68。\n"
+            "- L6（6键三字）与 L8（8键四字）**只收录高频且绝对不可拆分的固定词组**（如 是不是、能不能、有没有、还不错、为什么、差不多、用不习惯、乱七八糟）；"
+            "严禁收录可拆组合（如 知识图谱、他们的、输入法——其中输入法走 L2），也严禁收录两字词重复连打（如 开工开工、测试测试）；若没有够格的，promote_l68 直接返回 []！\n"
             "请处理 pending_staging（中转区原始片段，含 gap_sec 间隔与 end_reason）：\n"
             "1. 若相邻片段因切屏(window_switch)/停顿(idle)导致一句话断成两半，请拼合还原为完整句放入 clean_sentences，并把其中的 words 重新切分为干净完整的真实词条（修复类似 是不+是、也应+该、打的 这类打字切碎残片）；\n"
             "2. 对废话残片、重复刷屏、测试乱码放入 discard_ids，绝不入库；\n"
             "3. graph_edges 只提炼真正有语义关联的「实义两字概念词或常用英文词」（如 自动→上屏、显示→习惯、默认→候选、代码→bug），严禁把单字（的/我/了/就/个）或虚词停用词（就是/这个/但是/没有/时候/有点/一样）写入图谱；\n"
-            "4. 综合 pending_staging、frequent_4code_words、l2_candidates、l68_candidates，积极产出 promote_l4、promote_l2_single、promote_l68 与 domain_terms。\n"
+            "4. 仅在证据充分、确属用户常用习惯时，克制地从候选列表里精选少量条目写入 promote_l4、promote_l2_single、promote_l68 与 domain_terms。\n"
             "只返回严格合法 JSON（无 Markdown 代码块）：\n"
             "{\n"
             '  "summary": "简短中文清洗与分析总结",\n'
@@ -654,21 +677,53 @@ class CloudHabitAnalyzer:
                 self.storage.upsert_l4_rule(c, "whitelist", w, 0.95, "cloud_ai", str(it.get("reason", "")))
                 applied["l4"].append({"code": c, "word": w})
 
-        for it in res.get("promote_l2_single") or []:
+        # Code-level frequency & quality gate so Cloud AI cannot flood L2/L68 with 1-time flukes
+        obs_l2_counts, _ = _count_l2_pair_occurrences(self.storage, pending)
+        recent_texts = [s["text"] for s in self.storage.list_sentences(120)] + [p["text"] for p in pending]
+
+        for it in (res.get("promote_l2_single") or [])[:12]:
+            if len(applied["l2"]) >= 6:
+                break
             pw = str(it.get("prev_word", "")).strip()
             w = str(it.get("word", "")).strip()
             tc = str(it.get("trigger_code", "")).strip().lower() or (word_to_zrm_codes(w, 1)[0] if word_to_zrm_codes(w, 1) else "")
             rk = f"{pw}|{tc}"
-            if pw and len(w) == 1 and len(tc) == 2 and existing_l2.get(rk, {}).get("status") != "downgraded":
-                self.storage.upsert_l2_rule(pw, tc, w, 0.95, "active" if auto_l2 else "pending", "cloud_ai", str(it.get("reason", "")))
-                applied["l2"].append({"rule_key": rk, "word": w})
+            if not (pw and len(w) == 1 and len(tc) == 2 and ZH_ONLY_RE.fullmatch(pw) and ZH_ONLY_RE.fullmatch(w)):
+                continue
+            if pw.endswith(("不", "没")) or pw in L2_BAD_PREV_WORDS:
+                continue
+            if existing_l2.get(rk, {}).get("status") == "downgraded" or existing_l4.get(tc, {}).get("mode") == "blacklist":
+                continue
+            # Require genuine recurrence in user's actual history (never accept 1-time flukes like "用户+日")
+            obs_cnt = obs_l2_counts.get((pw, w), 0)
+            if obs_cnt == 0:
+                phrase = pw + w
+                obs_cnt = sum(t.count(phrase) for t in recent_texts)
+            min_cnt = 3 if w in L2_GENERIC_PARTICLES else 2
+            if obs_cnt < min_cnt:
+                continue
+            self.storage.upsert_l2_rule(pw, tc, w, 0.95, "active" if auto_l2 else "pending", "cloud_ai", str(it.get("reason", "")))
+            applied["l2"].append({"rule_key": rk, "word": w})
 
-        for it in res.get("promote_l68") or []:
+        for it in (res.get("promote_l68") or [])[:12]:
+            if len(applied["l68"]) >= 6:
+                break
             w = str(it.get("word", "")).strip()
             c = str(it.get("code", "")).strip().lower() or (word_to_zrm_codes(w, 1)[0] if word_to_zrm_codes(w, 1) else "")
-            if ((len(w) == 3 and len(c) == 6) or (len(w) == 4 and len(c) == 8)) and existing_l4.get(c, {}).get("mode") != "blacklist":
-                if self.storage.upsert_l68_rule(c, w, 0.96, "cloud_ai", str(it.get("reason", "不可拆整体词"))):
-                    applied["l68"].append({"code": c, "word": w})
+            if not (((len(w) == 3 and len(c) == 6) or (len(w) == 4 and len(c) == 8)) and ZH_ONLY_RE.fullmatch(w)):
+                continue
+            if existing_l4.get(c, {}).get("mode") == "blacklist":
+                continue
+            if w[-1] in L68_BAD_TAILS and w not in L68_KNOWN_INDIVISIBLE:
+                continue
+            # Block casual 2-char repetitions (e.g. "开工开工", "测试测试") unless heavily repeated
+            occ = sum(t.count(w) for t in recent_texts)
+            if len(w) == 4 and w[:2] == w[2:] and occ < 3:
+                continue
+            if occ < 2 and (w not in L68_KNOWN_INDIVISIBLE) and (not ABA_NEG_RE.fullmatch(w)):
+                continue
+            if self.storage.upsert_l68_rule(c, w, 0.96, "cloud_ai", str(it.get("reason", "不可拆整体词"))):
+                applied["l68"].append({"code": c, "word": w})
 
         for it in res.get("domain_terms") or []:
             w = str(it.get("word", "")).strip()

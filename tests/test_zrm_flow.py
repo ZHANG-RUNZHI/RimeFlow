@@ -644,22 +644,39 @@ class TestZrmFlowServerV3(unittest.TestCase):
 
         # 2. Local rule mining actively extracts L2 single-char & indivisible L6/L8 while blocking decomposable combos
         self.app.storage.save_sentence("这套输入法还不错，是不是可以解决手机端做不到的问题", ["这套", "输入", "法", "还不", "错", "是不", "是", "可以", "解决", "手机", "端", "做", "不到", "的", "问题"], "chat", "local_cleaned")
-        self.app.storage.save_sentence("主要是一个知识图谱，他们的输入法用不习惯", ["主要", "是", "一个", "知识", "图谱", "他们", "的", "输入", "法", "用", "不", "习惯"], "chat", "local_cleaned")
-        self.app.storage.save_sentence("主要是能不能这样写", ["主要", "是", "能不", "能", "这样", "写"], "chat", "local_cleaned")
+        self.app.storage.save_sentence("主要是一个知识图谱，他们的输入法用不习惯，用户日打字", ["主要", "是", "一个", "知识", "图谱", "他们", "的", "输入", "法", "用", "不", "习惯", "用户", "日", "打字"], "chat", "local_cleaned")
+        self.app.storage.save_sentence("主要是能不能这样写，主要是开工开工", ["主要", "是", "能不", "能", "这样", "写", "主要", "是", "开工", "开工"], "chat", "local_cleaned")
         self.app.cloud_ai.run_analysis(apply_changes=True)
 
         l2_map = {r["rule_key"]: r["word"] for r in self.app.storage.list_l2_rules()}
         self.assertEqual(l2_map.get("输入|fa"), "法")
         self.assertEqual(l2_map.get("主要|si"), "是")
-        # Broken fragment "是不" must NOT leak into L2 rules
+        # Broken fragment "是不" & 1-time fluke "用户+日" must NOT leak into L2 rules
         self.assertNotIn("是不|si", l2_map)
+        self.assertNotIn("用户|ri", l2_map)
 
         l68_words = {r["word"] for r in self.app.storage.list_l68_rules()}
         for expected in ("是不是", "能不能", "还不错", "做不到", "用不习惯"):
             self.assertIn(expected, l68_words)
-        # Decomposable phrases must NEVER enter L6/L8!
-        for forbidden in ("知识图谱", "他们的", "输入法"):
+        # Decomposable phrases & casual 2-char repetitions must NEVER enter L6/L8!
+        for forbidden in ("知识图谱", "他们的", "输入法", "开工开工"):
             self.assertNotIn(forbidden, l68_words)
+
+        # 3. Even if Cloud AI hallucinates 1-time L2 ("用户|ri->日") or repeated 2-char L8 ("开工开工"), _apply_cloud blocks them!
+        fake_cloud = {
+            "clean_sentences": [],
+            "discard_ids": [],
+            "promote_l2_single": [
+                {"prev_word": "用户", "trigger_code": "ri", "word": "日", "reason": "noise"},
+                {"prev_word": "直接", "trigger_code": "tv", "word": "推", "reason": "noise"},
+            ],
+            "promote_l68": [
+                {"code": "klgsklgs", "word": "开工开工", "reason": "noise"},
+            ],
+        }
+        applied = self.app.cloud_ai._apply_cloud(fake_cloud, [], self.app.storage.get_settings())
+        self.assertEqual(applied["l2"], [])
+        self.assertEqual(applied["l68"], [])
 
 
 if __name__ == "__main__":
