@@ -18,6 +18,9 @@ from core.storage import FlowStorage, default_data_dir
 from core.zrm_codec import load_char_pinyin
 
 EN_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,23}$")
+# Only genuine standalone function/clause single chars may auto-activate Layer-1 3rd-key push;
+# content chars (e.g. 干/到/成/来/行/话) must NEVER silently auto-push unless explicitly added by user!
+AUTO_SINGLE_PUSH_CHARS = set("的了个和把吧呢吗啊们着被给让就也都再又挺真很太")
 
 
 def _lua_escape(s: str) -> str:
@@ -254,8 +257,8 @@ class PolicyCompiler:
         l68_rules: dict[str, Any],
         blacklist: dict[str, bool],
     ) -> dict[str, Any]:
-        min_commits = max(1, int(settings.get("single_push_min_commits", 3)))
-        min_ratio = float(settings.get("single_push_min_ratio", 0.75))
+        min_commits = max(4, int(settings.get("single_push_min_commits", 4)))
+        min_ratio = max(0.80, float(settings.get("single_push_min_ratio", 0.80)))
 
         manual_rules = {r["code"]: r for r in self.storage.list_single_push_rules()}
         pseudo_rows = self.storage.list_pseudo_splits()
@@ -263,7 +266,7 @@ class PolicyCompiler:
             r["code4"]: {"head_word": r["head_word"], "hits": int(r["hits"])} for r in pseudo_rows
         }
 
-        # Aggregate 2-key single-char commits vs 4-key 2-char words starting with the same 2 keys
+        # Aggregate 2-key single-char commits vs ALL 3/4/6/8-key multi-char words starting with the same 2 keys!
         single_best: dict[str, tuple[str, int]] = {}
         word_prefix_commits: dict[str, int] = defaultdict(int)
         tail_prefixes3: dict[str, bool] = {}
@@ -277,16 +280,16 @@ class PolicyCompiler:
                 if zh_singles:
                     best = max(zh_singles, key=lambda e: (e["commits"], e["last_seen"]))
                     single_best[code] = (best["word"], int(best["commits"]))
-            elif len(code) == 4 and code.isalpha():
+            elif len(code) >= 3 and code.isalpha():
                 if code in pseudo_split_map:
                     continue
                 zh_words = [
-                    e for e in entries if len(e["word"]) == 2 and not EN_WORD_RE.fullmatch(e["word"]) and e["auto_rejects"] == 0
+                    e for e in entries if len(e["word"]) >= 2 and not EN_WORD_RE.fullmatch(e["word"]) and e["auto_rejects"] == 0
                 ]
                 if zh_words:
-                    tot4 = sum(int(e["commits"]) for e in zh_words)
-                    if tot4 > 0:
-                        word_prefix_commits[code[:2]] += tot4
+                    tot_multi = sum(int(e["commits"]) for e in zh_words)
+                    if tot_multi > 0:
+                        word_prefix_commits[code[:2]] += tot_multi
                         auto_exemptions[code[:3]] = True
                         tail_prefixes3[code[:3]] = True
 
@@ -347,7 +350,7 @@ class PolicyCompiler:
                         "exemptions": prefixes[:8],
                     }
                 )
-            elif sw and scnt >= min_commits and ratio >= min_ratio:
+            elif sw and (sw in AUTO_SINGLE_PUSH_CHARS) and scnt >= min_commits and ratio >= min_ratio:
                 single_push_map[c2] = {"word": sw, "ratio": ratio, "commits": scnt, "source": "auto"}
                 overview.append(
                     {
@@ -552,8 +555,13 @@ class PolicyCompiler:
 
         elif etype == "single_push_undo":
             p3 = str(event.get("prefix3", "")).strip().lower()
+            c2 = str(event.get("code2", "")).strip().lower()
+            w = str(event.get("word", "")).strip()
             if len(p3) == 3:
                 self.storage.record_single_push_exemption(p3, "undo_learned")
+                dirty = True
+            if len(c2) == 2 and w:
+                self.storage.penalize_accidental_word_stat(c2, w)
                 dirty = True
 
         elif etype == "correction_pair":

@@ -733,15 +733,21 @@ class TestZrmFlowServerV3(unittest.TestCase):
             "pseudo_split_enabled": True,
             "semantic_typo_enabled": True,
         })
-        # 1. Layer 1: high-purity single chars (le->了 100%, he->和 80% with collision hexn->核心)
+        # 1. Layer 1: high-purity standalone particle single chars (le->了 100%, he->和 80% with collision hexn->核心)
+        # Content chars (gj->干) & 3-key shorthand collisions (gjj->感觉) MUST NEVER silently auto-push!
         for _ in range(4):
             self.app.storage.record_normal_commit("le", "了", 0)
             self.app.storage.record_normal_commit("he", "和", 0)
+        for _ in range(6):
+            self.app.storage.record_normal_commit("gj", "干", 0)
+        self.app.storage.record_normal_commit("gjj", "感觉", 0)
         self.app.storage.record_normal_commit("hexn", "核心", 0)
         pol = self.app.policy.build_policy()
         self.assertIn("le", pol["single_push_map"])
         self.assertIn("he", pol["single_push_map"])
+        self.assertNotIn("gj", pol["single_push_map"])
         self.assertTrue(pol["single_push_exemptions"].get("hex"))
+        self.assertTrue(pol["single_push_exemptions"].get("gjj"))
 
         # Typing le + yige -> 'y' triggers Layer 1 push of '了', leaving 'y' -> finishes '一个'!
         self.app.sandbox.reset()

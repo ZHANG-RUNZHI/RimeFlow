@@ -12,6 +12,8 @@ local M = {
 
     pending_correction = nil,
     last_normal_commit = nil,
+    last_single_push = nil,
+    session_exempt_p3 = {},
     semantic_typo_offer = nil,
     in_managed_commit = false,
     last_input_seen = "",

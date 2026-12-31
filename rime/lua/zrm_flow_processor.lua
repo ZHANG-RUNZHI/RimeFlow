@@ -580,6 +580,19 @@ function M.func(key, env)
         elseif repr == "comma" then
             ipc.append_event({ type = "sentence_boundary", char = "，" })
         elseif repr == "BackSpace" then
+            -- 若刚触发过第一层单字顶功（如误顶出单字）且立即退格删除，毫秒级内存豁免该 3 码前缀并锁定本次正常输入，绝不连环误顶！
+            local lsp = state.last_single_push
+            if lsp and (os.clock() - lsp.clock) <= 4.0 then
+                state.session_exempt_p3[lsp.prefix3] = true
+                state.activate_normal_4key_lock()
+                ipc.append_event({
+                    type = "single_push_undo",
+                    code2 = lsp.code2,
+                    prefix3 = lsp.prefix3,
+                    word = lsp.word,
+                })
+                state.last_single_push = nil
+            end
             local nc = state.last_normal_commit
             if nc and (os.clock() - nc.clock) <= 4.0 then
                 state.pending_correction = {
@@ -663,9 +676,10 @@ function M.func(key, env)
     if len == 2 and cfg.single_push_enabled and (not state.is_normal_4key_locked()) and is_lower_alpha(repr) and is_chinese_menu(context) then
         local sp = type(policy.single_push_map) == "table" and policy.single_push_map[inp] or nil
         if type(sp) == "table" and sp.word and utf8_len(sp.word) == 1 then
-            local p3 = inp .. repr
+            local p3 = (inp .. repr):lower()
             local live = cfg.local_ai_enabled and ipc.get_live_predictions() or nil
-            local is_exempt = (type(policy.single_push_exemptions) == "table" and policy.single_push_exemptions[p3] == true)
+            local is_exempt = (state.session_exempt_p3[p3] == true)
+                or (type(policy.single_push_exemptions) == "table" and policy.single_push_exemptions[p3] == true)
                 or live_has_prefix(live, p3)
             if not is_exempt then
                 local seg = context.composition:back()
@@ -689,6 +703,12 @@ function M.func(key, env)
                     state.push_word(commit_w)
                     state.release_normal_4key_lock()
                     emit_correction_if_pending(inp, commit_w)
+                    state.last_single_push = {
+                        code2 = inp:lower(),
+                        prefix3 = p3,
+                        word = commit_w,
+                        clock = os.clock(),
+                    }
                     state.last_normal_commit = {
                         code = inp:lower(),
                         word = commit_w,
