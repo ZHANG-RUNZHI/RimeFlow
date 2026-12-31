@@ -678,6 +678,50 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.assertEqual(applied["l2"], [])
         self.assertEqual(applied["l68"], [])
 
+    def test_typing_speed_avg_peak_and_reset(self) -> None:
+        self.app.storage.reset_all_learning(keep_ai_config=True)
+        base = 1798700000.0
+        # Burst 1: 6 consecutive 2-char words spaced 1.0s apart (5.0s, 10 chars after 1st word -> 120.0 cpm!)
+        # Include an accidental <0.1s duplicate log that must be deduplicated cleanly
+        samples = [
+            (base + 0.0, "今天"),
+            (base + 1.0, "天气"),
+            (base + 1.05, "天气"),  # duplicate within 0.25s -> ignored
+            (base + 2.0, "真的"),
+            (base + 3.0, "非常"),
+            (base + 4.0, "舒服"),
+            (base + 5.0, "开心"),
+            # 30s idle pause -> new burst!
+            (base + 35.0, "晚上"),
+            (base + 37.0, "一起"),
+            (base + 39.0, "吃饭"),  # 4.0s, 4 chars -> 60.0 cpm
+        ]
+        with self.app.storage._lock:
+            for ts, word in samples:
+                self.app.storage._conn.execute(
+                    "INSERT INTO raw_events (event_type, payload_json, created_at) VALUES (?, ?, ?)",
+                    ("manual_commit", json.dumps({"committed": word}, ensure_ascii=False), ts),
+                )
+            self.app.storage._conn.commit()
+        self.app.storage._speed_cache = None
+
+        sp = self.app.storage.get_typing_speed_stats()
+        # Total active: 14 chars / 9.0s = 93.3 cpm; peak sliding window (>=5s, >=10 chars): 10 / 5.0 * 60 = 120.0 cpm
+        self.assertAlmostEqual(sp["avg_cpm"], 93.3, places=1)
+        self.assertAlmostEqual(sp["peak_cpm"], 120.0, places=1)
+        self.assertEqual(sp["total_chars"], 18)
+
+        # Exposed cleanly in /api/state and wiped cleanly on reset
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/state", timeout=5) as r:
+            st = json.loads(r.read().decode("utf-8"))
+            self.assertAlmostEqual(st["typing_speed"]["peak_cpm"], 120.0, places=1)
+
+        self.app.storage.reset_all_learning(keep_ai_config=True)
+        sp_zero = self.app.storage.get_typing_speed_stats()
+        self.assertEqual(sp_zero["avg_cpm"], 0.0)
+        self.assertEqual(sp_zero["peak_cpm"], 0.0)
+        self.assertEqual(sp_zero["total_chars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -81,6 +81,7 @@ class FlowStorage:
         self.db_path = db_path or (default_data_dir() / "zrm_flow.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._speed_cache: tuple[int, dict[str, Any]] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -325,6 +326,7 @@ class FlowStorage:
                 "total_rejects",
                 "top1_commits",
                 "non_top1_commits",
+                "peak_cpm_x10",
                 "sentences_recorded",
                 "staging_discarded",
             ):
@@ -505,6 +507,114 @@ class FlowStorage:
                 for r in rows
             ]
 
+    def get_typing_speed_stats(self, max_events: int = 5000) -> dict[str, Any]:
+        """
+        Compute real-world average & peak typing speed (chars/min) from active typing bursts:
+        - Active burst splits on pauses > 4.0s (thinking/idle time never drags down average)
+        - Excludes each burst's first word (timer starts after 1st commit) and requires >= 4 chars & >= 1.5s
+        - Peak uses a >= 5.0s & >= 10 chars sliding window to prevent short-word spikes
+        - Deduplicates < 0.25s identical-word logs and caches by latest raw_events.id
+        """
+        commit_types = ("manual_commit", "auto_push", "manual_select", "auto_commit", "semantic_typo_pick")
+        with self._lock:
+            last_row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS mid FROM raw_events WHERE event_type IN (?, ?, ?, ?, ?)",
+                commit_types,
+            ).fetchone()
+            max_id = int(last_row["mid"]) if last_row else 0
+            if self._speed_cache is not None and self._speed_cache[0] == max_id:
+                return dict(self._speed_cache[1])
+
+            peak_row = self._conn.execute("SELECT val FROM metrics WHERE key = 'peak_cpm_x10'").fetchone()
+            stored_peak = (int(peak_row["val"]) / 10.0) if peak_row else 0.0
+
+            rows = self._conn.execute(
+                """
+                SELECT created_at, payload_json FROM (
+                    SELECT id, created_at, payload_json
+                    FROM raw_events
+                    WHERE event_type IN (?, ?, ?, ?, ?)
+                    ORDER BY id DESC
+                    LIMIT ?
+                ) ORDER BY created_at ASC
+                """,
+                (*commit_types, int(max_events)),
+            ).fetchall()
+
+        events: list[tuple[float, int, str]] = []
+        total_chars = 0
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            word = str(payload.get("committed") or "").strip()
+            if not word:
+                continue
+            ts = float(r["created_at"] or 0.0)
+            if events and events[-1][2] == word and abs(ts - events[-1][0]) < 0.25:
+                continue
+            wlen = len(word)
+            events.append((ts, wlen, word))
+            total_chars += wlen
+
+        bursts: list[list[tuple[float, int, str]]] = []
+        cur: list[tuple[float, int, str]] = []
+        for ev in events:
+            if cur and (ev[0] - cur[-1][0]) > 4.0:
+                bursts.append(cur)
+                cur = [ev]
+            else:
+                cur.append(ev)
+        if cur:
+            bursts.append(cur)
+
+        active_chars = 0
+        active_sec = 0.0
+        valid_bursts = 0
+        peak_cpm = stored_peak
+
+        for b in bursts:
+            if len(b) < 3:
+                continue
+            dur = b[-1][0] - b[0][0]
+            chars = sum(x[1] for x in b[1:])
+            if dur >= 1.5 and chars >= 4:
+                active_chars += chars
+                active_sec += dur
+                valid_bursts += 1
+            for i in range(len(b)):
+                c_sum = 0
+                for j in range(i + 1, len(b)):
+                    c_sum += b[j][1]
+                    dt = b[j][0] - b[i][0]
+                    if dt >= 5.0 and c_sum >= 10:
+                        cpm = (c_sum / dt) * 60.0
+                        if cpm > peak_cpm:
+                            peak_cpm = cpm
+                        break
+
+        avg_cpm = round((active_chars / active_sec) * 60.0, 1) if active_sec > 0 else 0.0
+        peak_cpm = round(peak_cpm, 1)
+
+        if peak_cpm > stored_peak:
+            with self._lock:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO metrics (key, val) VALUES ('peak_cpm_x10', ?)",
+                    (int(round(peak_cpm * 10)),),
+                )
+                self._conn.commit()
+
+        result = {
+            "avg_cpm": avg_cpm,
+            "peak_cpm": peak_cpm,
+            "total_chars": total_chars,
+            "active_bursts": valid_bursts,
+        }
+        with self._lock:
+            self._speed_cache = (max_id, dict(result))
+        return result
+
     # ---------- L4 Rules (2-char words) ----------
     def upsert_l4_rule(
         self, code: str, mode: str, word: str = "", confidence: float = 0.96, source: str = "user", reason: str = ""
@@ -683,6 +793,7 @@ class FlowStorage:
             ).rowcount
             self._conn.commit()
             self._conn.execute("VACUUM")
+            self._speed_cache = None
             return {
                 "pruned_words": c1,
                 "pruned_edges": c2,
@@ -740,6 +851,7 @@ class FlowStorage:
                 "total_rejects",
                 "top1_commits",
                 "non_top1_commits",
+                "peak_cpm_x10",
                 "sentences_recorded",
                 "staging_discarded",
             ):
@@ -749,6 +861,7 @@ class FlowStorage:
                 self._conn.execute("VACUUM")
             except sqlite3.OperationalError:
                 pass
+            self._speed_cache = None
         return {"ok": True, "keep_ai_config": keep_ai_config, "blank_slate": True}
 
     # ---------- Typos ----------

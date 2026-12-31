@@ -226,6 +226,7 @@ class FlowApp:
             "system": self.get_system_status(),
             "local_ai": self.get_local_ai_status(),
             "metrics": self.storage.get_metrics(),
+            "typing_speed": self.storage.get_typing_speed_stats(),
             "settings": self.storage.get_settings(),
             "auto_commits": self.storage.list_auto_commits(80, verdict=verdict, level=level),
             "l2_rules": self.storage.list_l2_rules(),

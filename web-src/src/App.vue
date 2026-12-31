@@ -132,24 +132,22 @@
         <!-- ==================== PAGE 1: SANDBOX ==================== -->
         <div v-show="page === 'sandbox'" class="page-panel">
           <div class="kpi-grid">
-            <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
-              <a-statistic title="累计节省按键" :value="totalSavedKeys" :value-style="{ fontWeight: 700 }" />
-              <div class="kpi-sub">
-                二码 {{ metrics.keys_saved_l2 || 0 }} · 四码 {{ metrics.spaces_saved_l4 || 0 }} · 长词
-                {{ metrics.spaces_saved_l68 || 0 }} · 顶功 {{ metrics.spaces_saved_push || 0 }}
-              </div>
-            </a-card>
-
-            <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
+            <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
               <a-statistic
-                title="快捷选词"
-                :value="metrics.no_number_selects || 0"
+                title="打字速度"
+                :value="avgCpmNum"
+                :precision="1"
+                placeholder="--"
                 :value-style="{ fontWeight: 700 }"
-              />
-              <div class="kpi-sub">u / i 选词累计次数</div>
+              >
+                <template v-if="avgCpmNum !== undefined" #suffix>
+                  <span class="kpi-unit">字/分</span>
+                </template>
+              </a-statistic>
+              <div class="kpi-sub" :title="speedTooltip">{{ speedSub }}</div>
             </a-card>
 
-            <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
+            <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
               <a-statistic
                 :title="accuracyTitle"
                 :value="accuracyNum"
@@ -159,19 +157,30 @@
               >
                 <template v-if="accuracyNum !== undefined" #suffix>%</template>
               </a-statistic>
-              <div class="kpi-sub">{{ accuracySub }}</div>
+              <div class="kpi-sub" :title="accuracySub">{{ accuracySub }}</div>
             </a-card>
 
-            <a-card :bordered="true" :body-style="{ padding: '16px 20px' }">
+            <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
+              <a-statistic title="累计节省按键" :value="totalSavedKeys" :value-style="{ fontWeight: 700 }" />
+              <div class="kpi-sub" :title="savedKeysTooltip">{{ savedKeysSub }}</div>
+            </a-card>
+
+            <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
+              <a-statistic
+                title="快捷选词"
+                :value="metrics.no_number_selects || 0"
+                :value-style="{ fontWeight: 700 }"
+              />
+              <div class="kpi-sub">u / i 选词累计次数</div>
+            </a-card>
+
+            <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
               <a-statistic
                 title="词语关联数"
                 :value="graphData.edge_count || 0"
                 :value-style="{ fontWeight: 700 }"
               />
-              <div class="kpi-sub">
-                主题 {{ graphData.topic_edge_count || 0 }} · 连词 {{ graphData.seq_edge_count || 0 }} · 待整理
-                {{ pendingStgCount }}
-              </div>
+              <div class="kpi-sub" :title="graphSub">{{ graphSub }}</div>
             </a-card>
           </div>
 
@@ -1401,6 +1410,7 @@ const newTypo = reactive({ wrong_code: "", correct_code: "", word: "" });
 const localStatus = computed(() => state.value.local_ai || {});
 const sysStatus = computed(() => state.value.system || {});
 const metrics = computed(() => state.value.metrics || {});
+const typingSpeed = computed(() => state.value.typing_speed || {});
 const sandbox = computed(() => state.value.sandbox || {});
 const autoCommits = computed(() => state.value.auto_commits || []);
 const stagingRows = computed(() => state.value.staging || []);
@@ -1423,6 +1433,48 @@ const totalSavedKeys = computed(() => {
   const m = metrics.value;
   return (m.keys_saved_l2 || 0) + (m.spaces_saved_l4 || 0) + (m.spaces_saved_l68 || 0) + (m.spaces_saved_push || 0);
 });
+
+const savedKeysSub = computed(() => {
+  const m = metrics.value;
+  const direct = (m.keys_saved_l2 || 0) + (m.spaces_saved_l4 || 0) + (m.spaces_saved_l68 || 0);
+  return `直出 ${direct} · 顶功 ${m.spaces_saved_push || 0}`;
+});
+
+const savedKeysTooltip = computed(() => {
+  const m = metrics.value;
+  return `二码 ${m.keys_saved_l2 || 0} · 四码 ${m.spaces_saved_l4 || 0} · 长词 ${m.spaces_saved_l68 || 0} · 顶功 ${
+    m.spaces_saved_push || 0
+  }`;
+});
+
+const avgCpmNum = computed(() => {
+  const v = Number(typingSpeed.value.avg_cpm || 0);
+  return v > 0 ? v : undefined;
+});
+
+const speedSub = computed(() => {
+  const peak = Number(typingSpeed.value.peak_cpm || 0);
+  const chars = Number(typingSpeed.value.total_chars || 0);
+  const peakStr = peak > 0 ? `${peak.toFixed(1)}` : "--";
+  return `峰值 ${peakStr} · 累计 ${chars} 字`;
+});
+
+const speedTooltip = computed(() => {
+  const avg = Number(typingSpeed.value.avg_cpm || 0);
+  const peak = Number(typingSpeed.value.peak_cpm || 0);
+  const chars = Number(typingSpeed.value.total_chars || 0);
+  const bursts = Number(typingSpeed.value.active_bursts || 0);
+  return `平均 ${avg > 0 ? avg.toFixed(1) : "--"} 字/分 · 峰值 ${
+    peak > 0 ? peak.toFixed(1) : "--"
+  } 字/分（5 秒滑动窗）· 有效连打 ${bursts} 段 · 累计 ${chars} 字`;
+});
+
+const graphSub = computed(
+  () =>
+    `主题 ${graphData.value.topic_edge_count || 0} · 连词 ${graphData.value.seq_edge_count || 0} · 待整理 ${
+      pendingStgCount.value
+    }`
+);
 
 const isDinggongOnly = computed(() => {
   const st = state.value.settings || form;
