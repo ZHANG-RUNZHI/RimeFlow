@@ -370,14 +370,20 @@ class FlowStorage:
         t = text.strip()
         if not t or not words:
             return 0
+        now = time.time()
         with self._lock:
+            last = self._conn.execute(
+                "SELECT id, text, created_at FROM staging_sentences ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if last and last["text"] == t and (now - float(last["created_at"] or 0.0)) < 3.0:
+                return int(last["id"])
             cur = self._conn.execute(
                 """
                 INSERT INTO staging_sentences
                     (text, words_json, scene, end_reason, hwnd, window_title, status, note, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)
                 """,
-                (t, json.dumps(words, ensure_ascii=False), scene, end_reason, int(hwnd), window_title, time.time()),
+                (t, json.dumps(words, ensure_ascii=False), scene, end_reason, int(hwnd), window_title, now),
             )
             self._conn.commit()
             return int(cur.lastrowid or 0)

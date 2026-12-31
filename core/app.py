@@ -13,8 +13,10 @@ Clean orchestration of:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -594,32 +596,128 @@ def make_handler(app: FlowApp):
     return Handler
 
 
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """Prevents Windows SO_REUSEADDR dual-bind where two processes share the same port."""
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class InstanceLock:
+    """OS-level single-instance lock keyed by resolved data_dir to prevent duplicate daemons."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir.resolve()
+        self.pid_file = self.data_dir / "daemon.pid"
+        self._handle: Any = None
+        self._fp: Any = None
+
+    def acquire(self) -> bool:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            import ctypes
+
+            key = hashlib.sha1(str(self.data_dir).lower().encode("utf-8")).hexdigest()[:16]
+            mutex_name = f"Local\\RimeFlowDaemon_{key}"
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.CreateMutexW(None, 0, mutex_name)
+            err = ctypes.get_last_error()
+            if not handle:
+                return False
+            if err == 183:  # ERROR_ALREADY_EXISTS
+                kernel32.CloseHandle(handle)
+                return False
+            self._handle = handle
+        else:
+            import fcntl
+
+            fp = (self.data_dir / "daemon.lock").open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fp.close()
+                return False
+            self._fp = fp
+
+        try:
+            self.pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+        return True
+
+    def release(self) -> None:
+        if self._handle is not None:
+            try:
+                import ctypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+        if self._fp is not None:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+            self._fp = None
+        try:
+            if self.pid_file.exists() and self.pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                self.pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="zrm-flow Daemon")
+    parser = argparse.ArgumentParser(description="RimeFlow Daemon")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18928)
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--open-browser", action="store_true")
     args = parser.parse_args()
 
-    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
-    app = FlowApp(data_dir=data_dir, enable_win32_exec=True, enable_os_watch=True)
-    app.start()
-
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     url = f"http://{args.host}:{args.port}"
-    print(f"[zrm-flow] Running at {url}")
+    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+    lock = InstanceLock(data_dir)
+    if not lock.acquire():
+        print(f"[RimeFlow] Daemon already running for {data_dir}; skipping duplicate start.")
+        if args.open_browser:
+            webbrowser.open(url)
+        return
 
-    if args.open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-
+    app: FlowApp | None = None
+    server: ExclusiveHTTPServer | None = None
     try:
+        app = FlowApp(data_dir=data_dir, enable_win32_exec=True, enable_os_watch=True)
+        server = ExclusiveHTTPServer((args.host, args.port), make_handler(app))
+        app.start()
+        print(f"[RimeFlow] Running at {url}")
+
+        if args.open_browser:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+
         server.serve_forever()
+    except OSError as exc:
+        print(f"[RimeFlow] Failed to bind {url}: {exc}")
     except KeyboardInterrupt:
         pass
     finally:
-        server.shutdown()
-        app.stop()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if app is not None:
+            app.stop()
+        lock.release()
 
 
 if __name__ == "__main__":

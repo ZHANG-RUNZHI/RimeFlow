@@ -596,6 +596,38 @@ class TestZrmFlowServerV3(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_single_instance_lock_and_staging_dedup(self) -> None:
+        from core.app import ExclusiveHTTPServer, InstanceLock
+
+        # 1. OS single-instance lock prevents two daemons sharing the same data_dir
+        lock1 = InstanceLock(self.app.data_dir)
+        lock2 = InstanceLock(self.app.data_dir)
+        self.assertTrue(lock1.acquire())
+        try:
+            self.assertFalse(lock2.acquire())
+        finally:
+            lock1.release()
+        self.assertTrue(lock2.acquire())
+        lock2.release()
+
+        # 2. ExclusiveHTTPServer rejects dual-binding the same port on Windows
+        srv1 = ExclusiveHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        try:
+            bound_port = srv1.server_address[1]
+            with self.assertRaises(OSError):
+                srv2 = ExclusiveHTTPServer(("127.0.0.1", bound_port), make_handler(self.app))
+                srv2.server_close()
+        finally:
+            srv1.server_close()
+
+        # 3. Back-to-back identical staging writes within 3s are deduplicated cleanly
+        id1 = self.app.storage.enqueue_staging("打字快，按键少", ["打字", "按键"], "chat", "enter", 1)
+        id2 = self.app.storage.enqueue_staging("打字快，按键少", ["打字", "按键"], "chat", "enter", 1)
+        id3 = self.app.storage.enqueue_staging("下一句不同内容", ["下一", "内容"], "chat", "enter", 1)
+        self.assertEqual(id1, id2)
+        self.assertNotEqual(id1, id3)
+        self.assertEqual(self.app.storage.count_pending_staging(), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
