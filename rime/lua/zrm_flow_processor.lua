@@ -318,14 +318,30 @@ function M.init(env)
         emit_correction_if_pending(raw_code, text)
 
         if raw_code ~= "" and is_trackable_commit(text) then
-            ipc.append_event({
-                type = "manual_commit",
-                code = raw_code:lower(),
-                committed = text,
-                context_before = prev,
-                context_window = state.context_window(),
-            })
+            local low_code = raw_code:lower()
+            local offer = state.semantic_typo_offer
+            if offer and offer.code == low_code and offer.word == text and offer.correct_code ~= "" then
+                ipc.append_event({
+                    type = "semantic_typo_pick",
+                    wrong_code = low_code,
+                    correct_code = offer.correct_code,
+                    committed = text,
+                    selected_index = 1,
+                    context_before = prev,
+                    context_window = state.context_window(),
+                })
+                state.semantic_typo_offer = nil
+            else
+                ipc.append_event({
+                    type = "manual_commit",
+                    code = low_code,
+                    committed = text,
+                    context_before = prev,
+                    context_window = state.context_window(),
+                })
+            end
         end
+        state.semantic_typo_offer = nil
         state.last_input_seen = ""
     end)
 end
@@ -495,15 +511,31 @@ function M.func(key, env)
             if committed then
                 if finished then
                     emit_correction_if_pending(inp, committed)
-                    ipc.append_event({
-                        type = "manual_select",
-                        code = inp,
-                        committed = committed,
-                        selected_index = target_idx,
-                        selected_key = repr,
-                        context_before = prev,
-                        context_window = state.context_window(),
-                    })
+                    local low_inp = inp:lower()
+                    local offer = state.semantic_typo_offer
+                    if offer and offer.code == low_inp and offer.word == committed and offer.correct_code ~= "" then
+                        ipc.append_event({
+                            type = "semantic_typo_pick",
+                            wrong_code = low_inp,
+                            correct_code = offer.correct_code,
+                            committed = committed,
+                            selected_index = target_idx,
+                            selected_key = repr,
+                            context_before = prev,
+                            context_window = state.context_window(),
+                        })
+                        state.semantic_typo_offer = nil
+                    else
+                        ipc.append_event({
+                            type = "manual_select",
+                            code = inp,
+                            committed = committed,
+                            selected_index = target_idx,
+                            selected_key = repr,
+                            context_before = prev,
+                            context_window = state.context_window(),
+                        })
+                    end
                     state.last_input_seen = ""
                 else
                     state.last_input_seen = context.input or ""

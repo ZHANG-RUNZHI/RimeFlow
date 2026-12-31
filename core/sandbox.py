@@ -18,6 +18,34 @@ from core.policy import PolicyCompiler
 from core.storage import FlowStorage
 from core.zrm_codec import load_initial_chars, load_syllable_chars, pinyin_phrase_to_zrm
 
+QWERTY_ADJ: dict[str, str] = {
+    "q": "was", "w": "qeasd", "e": "wrsdf", "r": "etdfg", "t": "ryfgh",
+    "y": "tughj", "u": "yihjk", "i": "uojkl", "o": "ipkl", "p": "ol",
+    "a": "qwszx", "s": "qweadzxc", "d": "wersfxcv", "f": "ertdgcvb", "g": "rtyfhvbn",
+    "h": "tyugjbnm", "j": "yuihknm", "k": "uiojlm", "l": "iopk",
+    "z": "asx", "x": "zsdc", "c": "xdfv", "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
+}
+
+
+def _match_typo_4(typed: str, target: str, key_confusions: dict[str, int] | None) -> tuple[bool, float, str]:
+    if len(typed) != 4 or len(target) != 4 or typed == target:
+        return False, 0.0, ""
+    diffs = [i for i in range(4) if typed[i] != target[i]]
+    if len(diffs) == 1:
+        idx = diffs[0]
+        wc, rc = typed[idx], target[idx]
+        role = "initial" if (idx % 2 == 0) else "final"
+        if key_confusions and f"{role}:{wc}>{rc}" in key_confusions:
+            return True, 2.0, "personal_key"
+        if rc in QWERTY_ADJ.get(wc, ""):
+            return True, 1.0, "qwerty_adj"
+        return False, 0.0, ""
+    if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+        i, j = diffs[0], diffs[1]
+        if typed[i] == target[j] and typed[j] == target[i]:
+            return True, 1.25, "transpose"
+    return False, 0.0, ""
+
 RAW_PHRASES: list[tuple[str, list[str]]] = [
     ("ni hao", ["你好", "拟好"]),
     ("ni de", ["你的", "泥的"]),
@@ -163,7 +191,7 @@ class FlowSandbox:
             seen.add(dt["word"])
 
         tp = (pol.get("typo_map") or {}).get(code)
-        if tp and tp.get("word") and tp["word"] not in seen:
+        if tp and tp.get("word") and tp.get("auto_commit") and tp["word"] not in seen:
             cands.append({"text": tp["word"], "comment": "纠错", "type": "ai_typo", "full_match": True})
             seen.add(tp["word"])
 
@@ -221,7 +249,64 @@ class FlowSandbox:
                         cands.insert(0, p)
                         break
 
+            # Semantic double-pinyin typo candidate right below candidate #1 (position #2 = u key, never steals #1!)
+            if len(code) == 4 and cfg.get("semantic_typo_enabled", True):
+                sem = self._find_semantic_typo(code, pol, live)
+                if sem:
+                    sw, scode, from_live, is_pk = sem
+                    if cands and cands[0]["text"] != sw:
+                        first_is_full_2char = (len(cands[0]["text"]) == 2 and cands[0]["full_match"] and cands[0]["type"] in ("dict", "domain", "l4_live"))
+                        if from_live or is_pk or (not first_is_full_2char):
+                            cands = [c for c in cands if c["text"] != sw]
+                            cands.insert(
+                                1,
+                                {
+                                    "text": sw,
+                                    "comment": "纠" if cfg.get("show_ai_badge", True) else "",
+                                    "type": "semantic_typo",
+                                    "correct_code": scode,
+                                    "full_match": True,
+                                },
+                            )
+
         return cands
+
+    def _find_semantic_typo(
+        self, code: str, pol: dict[str, Any], live: dict[str, Any] | None
+    ) -> tuple[str, str, bool, bool] | None:
+        if len(code) != 4:
+            return None
+        tp = (pol.get("typo_map") or {}).get(code)
+        if tp and tp.get("word") and not tp.get("auto_commit"):
+            return str(tp["word"]), str(tp.get("correct_code") or ""), True, True
+
+        kc = pol.get("key_confusions") or {}
+        best: tuple[float, str, str, bool, bool] | None = None
+
+        def consider(tcode: str, word: str, conf: float, base_mult: float, from_live: bool) -> None:
+            nonlocal best
+            if not word or len(word) != 2:
+                return
+            ok, dmult, kind = _match_typo_4(code, tcode, kc)
+            if not ok:
+                return
+            sc = conf * dmult * base_mult
+            if best is None or sc > best[0]:
+                best = (sc, word, tcode, from_live, kind == "personal_key")
+
+        if live:
+            for tcode, info in (live.get("l4_by_code") or {}).items():
+                if isinstance(info, dict) and float(info.get("confidence", 0)) >= 0.72:
+                    consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.78)), 1.4, True)
+        for src_map, mult in ((pol.get("l4_whitelist") or {}, 0.95), (pol.get("domain_terms") or {}, 0.95)):
+            for tcode, info in src_map.items():
+                if isinstance(info, dict):
+                    consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.90)), mult, False)
+        for tcode, info in (pol.get("word_stats") or {}).items():
+            if isinstance(info, dict) and int(info.get("commits", 0)) >= 3 and float(info.get("confidence", 0)) >= 0.75:
+                consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.80)), 0.90, False)
+
+        return (best[1], best[2], best[3], best[4]) if best else None
 
     def _eval_l2_single(self, code: str, pol: dict[str, Any]) -> tuple[bool, str, float, str]:
         """Strict 2-key -> 1-char single character auto-commit ONLY."""
@@ -487,8 +572,19 @@ class FlowSandbox:
                 tidx = self.page * page_size + offset
                 if tidx < len(cands):
                     ch = cands[tidx]
-                    self._commit_normal(self.composing, ch["text"], tidx, False, True, ch["full_match"])
-                    self.last_action = f"按 {k} 选第 {tidx+1} 项：「{ch['text']}」"
+                    self._commit_normal(
+                        self.composing,
+                        ch["text"],
+                        tidx,
+                        False,
+                        True,
+                        ch["full_match"],
+                        semantic_correct_code=str(ch.get("correct_code", "")) if ch.get("type") == "semantic_typo" else "",
+                    )
+                    if ch.get("type") == "semantic_typo":
+                        self.last_action = f"语义纠错上屏：「{ch['text']}」（已学习错码与键位习惯）"
+                    else:
+                        self.last_action = f"按 {k} 选第 {tidx+1} 项：「{ch['text']}」"
                 return self.snapshot()
             else:
                 nxt = (self.page + 1) * page_size
@@ -643,7 +739,14 @@ class FlowSandbox:
         return self.snapshot(pol)
 
     def _commit_normal(
-        self, code: str, word: str, selected_index: int, was_push: bool, no_num: bool, full_match: bool = True
+        self,
+        code: str,
+        word: str,
+        selected_index: int,
+        was_push: bool,
+        no_num: bool,
+        full_match: bool = True,
+        semantic_correct_code: str = "",
     ) -> None:
         self.committed_text += word
         if not full_match and len(code) > 2:
@@ -656,6 +759,20 @@ class FlowSandbox:
         self.page = 0
 
         prev_word = self.tracker.snapshot()["last_word"]
+        if semantic_correct_code and semantic_correct_code != used_code:
+            self.policy.ingest_event(
+                {
+                    "type": "semantic_typo_pick",
+                    "wrong_code": used_code,
+                    "correct_code": semantic_correct_code,
+                    "committed": word,
+                    "selected_index": selected_index,
+                    "context_before": prev_word,
+                }
+            )
+            if self.composing == "":
+                self._trigger_live_predict()
+            return
         if self.pending_correction and (time.time() - self.pending_correction["ts"]) <= 6.0:
             self.policy.ingest_event(
                 {

@@ -916,51 +916,100 @@
             </a-card>
 
             <a-card class="full-card" title="误敲纠错">
-              <a-space class="toolbar-row" wrap>
-                <a-input v-model="newTypo.wrong_code" placeholder="错码" style="width: 100px" />
-                <a-input v-model="newTypo.correct_code" placeholder="正码" style="width: 100px" />
-                <a-input v-model="newTypo.word" placeholder="目标词" style="width: 112px" />
-                <a-button type="primary" @click="addTypo">添加</a-button>
-              </a-space>
-              <div class="table-fill">
-                <a-table
-                  :data="typos"
-                  :bordered="false"
-                  :pagination="tablePagination"
-                  :scroll="{ y: '100%' }"
-                  :scrollbar="true"
-                  row-key="wrong_code"
-                  size="medium"
-                >
-                  <template #columns>
-                    <a-table-column title="错码" :width="92">
-                      <template #cell="{ record }">
-                        <span class="code-pill">{{ record.wrong_code }}</span>
+              <a-tabs v-model:active-key="typoTab" :animation="false" class="fill-tabs">
+                <a-tab-pane key="words" :title="`错码映射 (${typos.length})`">
+                  <a-space class="toolbar-row" wrap>
+                    <a-input v-model="newTypo.wrong_code" placeholder="错码" style="width: 96px" />
+                    <a-input v-model="newTypo.correct_code" placeholder="正码" style="width: 96px" />
+                    <a-input v-model="newTypo.word" placeholder="目标词" style="width: 108px" />
+                    <a-button type="primary" @click="addTypo">添加</a-button>
+                  </a-space>
+                  <div class="table-fill">
+                    <a-table
+                      :data="typos"
+                      :bordered="false"
+                      :pagination="tablePagination"
+                      :scroll="{ y: '100%' }"
+                      :scrollbar="true"
+                      row-key="wrong_code"
+                      size="medium"
+                    >
+                      <template #columns>
+                        <a-table-column title="错码" :width="92">
+                          <template #cell="{ record }">
+                            <span class="code-pill">{{ record.wrong_code }}</span>
+                          </template>
+                        </a-table-column>
+                        <a-table-column title="目标词">
+                          <template #cell="{ record }"><strong>{{ record.word }}</strong></template>
+                        </a-table-column>
+                        <a-table-column title="次数" data-index="occurrences" :width="72" />
+                        <a-table-column title="直出" :width="72">
+                          <template #cell="{ record }">
+                            <a-switch
+                              size="small"
+                              :model-value="record.auto_commit"
+                              @change="(v) => toggleTypo(record, v)"
+                            />
+                          </template>
+                        </a-table-column>
+                        <a-table-column title="操作" :width="84">
+                          <template #cell="{ record }">
+                            <a-button class="tbl-btn" size="mini" status="danger" @click="delTypo(record.wrong_code)">
+                              删除
+                            </a-button>
+                          </template>
+                        </a-table-column>
                       </template>
-                    </a-table-column>
-                    <a-table-column title="目标词">
-                      <template #cell="{ record }"><strong>{{ record.word }}</strong></template>
-                    </a-table-column>
-                    <a-table-column title="次数" data-index="occurrences" :width="72" />
-                    <a-table-column title="直出" :width="72">
-                      <template #cell="{ record }">
-                        <a-switch
-                          size="small"
-                          :model-value="record.auto_commit"
-                          @change="(v) => toggleTypo(record, v)"
-                        />
+                    </a-table>
+                  </div>
+                </a-tab-pane>
+
+                <a-tab-pane key="keys" :title="`键位习惯 (${keyConfusions.length})`">
+                  <div class="table-fill">
+                    <a-table
+                      :data="keyConfusions"
+                      :bordered="false"
+                      :pagination="tablePagination"
+                      :scroll="{ y: '100%' }"
+                      :scrollbar="true"
+                      size="medium"
+                    >
+                      <template #columns>
+                        <a-table-column title="位置" :width="92">
+                          <template #cell="{ record }">
+                            <a-tag class="tag-md" :color="record.pos_role === 'initial' ? 'arcoblue' : 'gray'">
+                              {{ record.pos_role === "initial" ? "声母位" : "韵母位" }}
+                            </a-tag>
+                          </template>
+                        </a-table-column>
+                        <a-table-column title="键位映射">
+                          <template #cell="{ record }">
+                            <span class="code-pill">{{ record.wrong_key }}</span>
+                            <span style="margin: 0 6px; color: #86909c">→</span>
+                            <span class="code-pill">{{ record.right_key }}</span>
+                          </template>
+                        </a-table-column>
+                        <a-table-column title="次数" data-index="hits" :width="72" />
+                        <a-table-column title="状态" :width="96">
+                          <template #cell="{ record }">
+                            <a-tag class="tag-md" :color="record.hits >= 2 ? 'green' : 'orangered'">
+                              {{ record.hits >= 2 ? "已生效" : "积累中" }}
+                            </a-tag>
+                          </template>
+                        </a-table-column>
+                        <a-table-column title="操作" :width="84">
+                          <template #cell="{ record }">
+                            <a-button class="tbl-btn" size="mini" status="danger" @click="delKeyConfusion(record)">
+                              删除
+                            </a-button>
+                          </template>
+                        </a-table-column>
                       </template>
-                    </a-table-column>
-                    <a-table-column title="操作" :width="84">
-                      <template #cell="{ record }">
-                        <a-button class="tbl-btn" size="mini" status="danger" @click="delTypo(record.wrong_code)">
-                          删除
-                        </a-button>
-                      </template>
-                    </a-table-column>
-                  </template>
-                </a-table>
-              </div>
+                    </a-table>
+                  </div>
+                </a-tab-pane>
+              </a-tabs>
             </a-card>
           </div>
         </div>
@@ -1106,6 +1155,10 @@
                 <div class="setting-row">
                   <span>五码顶功上屏</span>
                   <a-switch v-model="form.auto_push_5th_key" />
+                </div>
+                <div class="setting-row">
+                  <span>语义双拼纠错</span>
+                  <a-switch v-model="form.semantic_typo_enabled" />
                 </div>
               </div>
 
@@ -1292,6 +1345,7 @@ const CRUMB_MAP = {
 const collapsed = ref(false);
 const page = ref("sandbox");
 const graphTab = ref("viz");
+const typoTab = ref("words");
 const currentCrumbs = computed(() => CRUMB_MAP[page.value] || ["输入测试"]);
 
 const tablePagination = { pageSize: 12, showTotal: true, showPageSize: true, pageSizeOptions: [10, 12, 20, 50] };
@@ -1330,6 +1384,7 @@ const form = reactive({
   l2_auto_commit: true,
   l2_auto_promote: false,
   auto_push_5th_key: true,
+  semantic_typo_enabled: true,
   l4_unique_auto_commit: true,
   mouse_click_flush: true,
   auto_commit_threshold: 0.9,
@@ -1359,6 +1414,7 @@ const l4VisibleRules = computed(() => l4Rules.value.filter((r) => r.mode !== "bl
 const blacklistRules = computed(() => l4Rules.value.filter((r) => r.mode === "blacklist"));
 const l68Rules = computed(() => state.value.l68_rules || []);
 const typos = computed(() => state.value.typos || []);
+const keyConfusions = computed(() => state.value.key_confusions || []);
 const reports = computed(() => state.value.reports || []);
 
 const pendingStgCount = computed(() => state.value.pending_staging_count || 0);
@@ -1484,6 +1540,7 @@ function syncSettingsForm(s, force = false) {
   form.l2_auto_commit = !!s.l2_auto_commit;
   form.l2_auto_promote = !!s.l2_auto_promote;
   form.auto_push_5th_key = !!s.auto_push_5th_key;
+  form.semantic_typo_enabled = s.semantic_typo_enabled !== false;
   form.l4_unique_auto_commit = !!s.l4_unique_auto_commit;
   form.mouse_click_flush = !!s.mouse_click_flush;
   form.auto_commit_threshold = Number(s.auto_commit_threshold ?? 0.9);
@@ -1543,6 +1600,7 @@ function sourceLabel(s) {
       cloud_ai: "云端分析",
       local_ai: "本地模型",
       auto_promoted: "自动学习",
+      semantic_typo: "语义纠错",
       habit: "个人习惯",
       feedback: "上屏反馈",
       seed: "默认预设",
@@ -1660,6 +1718,14 @@ async function toggleTypo(rec, checked) {
 
 async function delTypo(wc) {
   await api("/api/typos/" + encodeURIComponent(wc), { method: "DELETE" });
+  refresh();
+}
+
+async function delKeyConfusion(rec) {
+  const path = `${encodeURIComponent(rec.pos_role)}/${encodeURIComponent(rec.wrong_key)}/${encodeURIComponent(
+    rec.right_key
+  )}`;
+  await api("/api/key-confusions/" + path, { method: "DELETE" });
   refresh();
 }
 

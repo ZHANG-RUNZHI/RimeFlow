@@ -184,6 +184,11 @@ class PolicyCompiler:
                     "auto_commit": bool(t["auto_commit"]),
                 }
 
+        # Personal double-pinyin key confusion pairs (activated once confirmed >= 2 times)
+        key_confusions: dict[str, int] = {}
+        for kc in self.storage.list_key_confusions(min_hits=2):
+            key_confusions[f"{kc['pos_role']}:{kc['wrong_key']}>{kc['right_key']}"] = int(kc["hits"])
+
         lua_settings = {
             k: settings[k]
             for k in (
@@ -195,6 +200,7 @@ class PolicyCompiler:
                 "auto_push_5th_key",
                 "auto_commit_threshold",
                 "auto_commit_typo",
+                "semantic_typo_enabled",
                 "local_ai_enabled",
                 "local_predict_l2",
                 "local_predict_l4",
@@ -218,6 +224,7 @@ class PolicyCompiler:
             "pin_words": pin_words,
             "word_stats": word_stats,
             "typo_map": typo_map,
+            "key_confusions": key_confusions,
         }
 
     def export_lua(self) -> dict[str, Any]:
@@ -393,6 +400,26 @@ class PolicyCompiler:
                 dirty = True
             elif len(wc) == 4 and len(rc) == 4 and wc != rc and rw and sum(a != b for a, b in zip(wc, rc)) <= 2:
                 self.storage.upsert_typo(wc, rc, rw, confidence=0.86, auto_commit=False, source="learned")
+                self.storage.learn_key_confusions_from_pair(wc, rc)
+                dirty = True
+
+        elif etype == "semantic_typo_pick":
+            wc = str(event.get("wrong_code", "")).strip().lower()
+            rc = str(event.get("correct_code", "")).strip().lower()
+            word = str(event.get("committed", "")).strip()
+            ctx_before = str(event.get("context_before") or snap["last_word"])
+            if len(wc) == 4 and len(rc) == 4 and wc != rc and word:
+                self.storage.upsert_typo(wc, rc, word, confidence=0.88, auto_commit=False, source="semantic_typo")
+                self.storage.learn_key_confusions_from_pair(wc, rc)
+                self.storage.record_normal_commit(
+                    code=rc,
+                    word=word,
+                    selected_index=1,
+                    was_push=False,
+                    no_num=True,
+                    context_before=ctx_before,
+                )
+                self.tracker.append_word(word, code=rc)
                 dirty = True
 
         elif etype in ("auto_push", "manual_select", "manual_commit"):

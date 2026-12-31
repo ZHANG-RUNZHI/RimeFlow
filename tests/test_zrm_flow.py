@@ -476,6 +476,46 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(snap_back["prompt_context"], "今天外面下雨了。所以")
         self.assertIn("下雨", snap_back["prev_words"])
 
+    def test_semantic_typo_correction_and_personal_key_confusion_learning(self) -> None:
+        # 1. Context predicts "出门" (cumf) -> user slips and types "cumg" (g adjacent to f on QWERTY)
+        self.graph.add_edge("下雨", "出门", "topic", 1.8)
+        self.graph.add_edge("不想", "出门", "seq", 1.6)
+        self.sb.reset()
+        self.tracker.append_word("下雨", "xwyu")
+        self.tracker.append_word("不想", "buxd")
+        self.local_ai.trigger("下雨不想", ["下雨", "不想"], scene="chat", sync=True)
+
+        snap = self._type("cumg")
+        cands = snap["candidates"]
+        # Position #2 (u key) MUST offer "出门" with badge "纠", NEVER stealing position #1!
+        self.assertGreaterEqual(len(cands), 2)
+        self.assertNotEqual(cands[0]["text"], "出门")
+        self.assertEqual(cands[1]["text"], "出门")
+        self.assertEqual(cands[1]["label"], "u")
+        self.assertEqual(cands[1]["comment"], "纠")
+
+        # 2. User taps 'u' -> confirms typo -> learns BOTH word typo ("cumg"->"出门") AND key confusion (final: g->f)!
+        snap = self.sb.process_key("u")
+        self.assertEqual(snap["committed_text"], "出门")
+        typos = {t["wrong_code"]: t for t in self.storage.list_typos()}
+        self.assertIn("cumg", typos)
+        self.assertEqual(typos["cumg"]["word"], "出门")
+        self.assertEqual(typos["cumg"]["correct_code"], "cumf")
+        kcs = {(k["pos_role"], k["wrong_key"], k["right_key"]): k["hits"] for k in self.storage.list_key_confusions(1)}
+        self.assertEqual(kcs.get(("final", "g", "f")), 1)
+
+        # 3. Personal double-pinyin confusion learning (non-QWERTY-adjacent pair: final 'e' -> 'j', e.g. forgetting an=j!)
+        self.storage.record_key_confusion("final", "e", "j", delta=2)
+        self.storage.upsert_l4_rule("shbj", "whitelist", "上班", 0.95, "user", "")
+        self.sb.reset()
+        # Even WITHOUT live prediction and even though 'e' and 'j' are far apart on QWERTY,
+        # typing "shbe" matches learned personal final confusion (e->j) -> offers "上班" at position #2 (u)!
+        snap2 = self._type("shbe")
+        self.assertGreaterEqual(len(snap2["candidates"]), 2)
+        self.assertEqual(snap2["candidates"][1]["text"], "上班")
+        self.assertEqual(snap2["candidates"][1]["label"], "u")
+        self.assertEqual(snap2["candidates"][1]["comment"], "纠")
+
 
 class TestZrmFlowServerV3(unittest.TestCase):
     def setUp(self) -> None:

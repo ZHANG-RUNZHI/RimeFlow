@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_push_5th_key": True,
     "auto_commit_threshold": 0.90,
     "auto_commit_typo": False,
+    "semantic_typo_enabled": True,
     "undo_window_sec": 4.5,
     "sentence_idle_sec": 25.0,
     "window_draft_ttl_sec": 60.0,
@@ -236,6 +237,15 @@ class FlowStorage:
                 CREATE TABLE IF NOT EXISTS metrics (
                     key TEXT PRIMARY KEY,
                     val INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS key_confusions (
+                    pos_role TEXT NOT NULL,
+                    wrong_key TEXT NOT NULL,
+                    right_key TEXT NOT NULL,
+                    hits INTEGER DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (pos_role, wrong_key, right_key)
                 );
                 """
             )
@@ -675,6 +685,7 @@ class FlowStorage:
                 "l4_rules",
                 "l68_rules",
                 "typo_rules",
+                "key_confusions",
                 "metrics",
             ):
                 self._conn.execute(f"DELETE FROM {tbl}")
@@ -762,6 +773,56 @@ class FlowStorage:
                 d["enabled"] = bool(d["enabled"])
                 out.append(d)
             return out
+
+    # ---------- Personal Double-Pinyin Key Confusions ----------
+    def record_key_confusion(self, pos_role: str, wrong_key: str, right_key: str, delta: int = 1) -> None:
+        role = pos_role if pos_role in ("initial", "final") else "any"
+        wk = (wrong_key or "").strip().lower()
+        rk = (right_key or "").strip().lower()
+        if len(wk) != 1 or len(rk) != 1 or wk == rk or not (wk.isalpha() and rk.isalpha()):
+            return
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO key_confusions (pos_role, wrong_key, right_key, hits, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(pos_role, wrong_key, right_key) DO UPDATE SET
+                    hits = key_confusions.hits + excluded.hits,
+                    updated_at = excluded.updated_at
+                """,
+                (role, wk, rk, max(1, int(delta)), now),
+            )
+            self._conn.commit()
+
+    def learn_key_confusions_from_pair(self, wrong_code: str, correct_code: str) -> bool:
+        wc = (wrong_code or "").strip().lower()
+        cc = (correct_code or "").strip().lower()
+        if len(wc) != 4 or len(cc) != 4 or wc == cc or not (wc.isalpha() and cc.isalpha()):
+            return False
+        diffs = [i for i in range(4) if wc[i] != cc[i]]
+        if len(diffs) != 1:
+            return False
+        idx = diffs[0]
+        role = "initial" if (idx % 2 == 0) else "final"
+        self.record_key_confusion(role, wc[idx], cc[idx])
+        return True
+
+    def list_key_confusions(self, min_hits: int = 1) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM key_confusions WHERE hits >= ? ORDER BY hits DESC, updated_at DESC",
+                (max(1, int(min_hits)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_key_confusion(self, pos_role: str, wrong_key: str, right_key: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM key_confusions WHERE pos_role = ? AND wrong_key = ? AND right_key = ?",
+                (pos_role, wrong_key.strip().lower(), right_key.strip().lower()),
+            )
+            self._conn.commit()
 
     # ---------- Graph Persistence ----------
     def load_all_graph(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

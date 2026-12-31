@@ -169,7 +169,7 @@ class FlowApp:
                                 ev = json.loads(line)
                                 if isinstance(ev, dict):
                                     self.policy.ingest_event(ev)
-                                    if ev.get("type") in ("auto_commit", "auto_push", "manual_select", "manual_commit"):
+                                    if ev.get("type") in ("auto_commit", "auto_push", "manual_select", "manual_commit", "semantic_typo_pick"):
                                         st = self.tracker.snapshot()
                                         if st["words"] or st.get("prev_words"):
                                             self.local_ai.trigger(
@@ -230,6 +230,7 @@ class FlowApp:
             "l4_rules": self.storage.list_l4_rules(),
             "l68_rules": self.storage.list_l68_rules(),
             "typos": self.storage.list_typos(),
+            "key_confusions": self.storage.list_key_confusions(min_hits=1),
             "staging": self.storage.list_staging(status="", limit=40),
             "pending_staging_count": self.storage.count_pending_staging(),
             "sentences": self.storage.list_sentences(30),
@@ -581,6 +582,13 @@ def make_handler(app: FlowApp):
                 app.policy.export_lua()
                 self._json({"ok": True})
                 return
+            if path.startswith("/api/key-confusions/"):
+                parts = urllib.parse.unquote(path[len("/api/key-confusions/") :]).split("/")
+                if len(parts) == 3:
+                    app.storage.delete_key_confusion(parts[0], parts[1], parts[2])
+                    app.policy.export_lua()
+                    self._json({"ok": True})
+                    return
             self._json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
     return Handler

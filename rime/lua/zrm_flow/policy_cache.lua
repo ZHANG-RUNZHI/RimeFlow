@@ -12,6 +12,7 @@ return {
         auto_push_5th_key = true,
         auto_commit_threshold = 0.90,
         auto_commit_typo = false,
+        semantic_typo_enabled = true,
         local_ai_enabled = true,
         local_predict_l2 = true,
         local_predict_l4 = true,
@@ -28,4 +29,5 @@ return {
     english_habits = {},
     word_stats = {},
     typo_map = {},
+    key_confusions = {},
 }

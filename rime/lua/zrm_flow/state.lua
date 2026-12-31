@@ -11,6 +11,7 @@ local M = {
     normal_4key_lock_clock = 0,
 
     pending_correction = nil,
+    semantic_typo_offer = nil,
     in_managed_commit = false,
     last_input_seen = "",
     seq = 0,
