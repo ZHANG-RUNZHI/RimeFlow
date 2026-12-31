@@ -471,8 +471,11 @@ class TestZrmFlowV3(unittest.TestCase):
 
         # Back to Window 1 (WeChat): previous sentence continuity resumes cleanly!
         tracker.switch_window(101, "微信", "chat", "wechat.exe")
+        # Stray leading comma after flush must NEVER create a comma-prefixed sentence!
+        tracker.append_punct("，")
         tracker.append_word("所以")
         snap_back = tracker.snapshot()
+        self.assertEqual(snap_back["text"], "所以")
         self.assertEqual(snap_back["prompt_context"], "今天外面下雨了。所以")
         self.assertIn("下雨", snap_back["prev_words"])
 

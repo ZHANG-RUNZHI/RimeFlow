@@ -146,10 +146,15 @@ class SentenceTracker:
                 self._expire_parked_drafts(now, draft_ttl)
 
                 # 3. Mouse left-click send detection (e.g. clicking WeChat "发送")
+                # Require >= 2 chars & 0.5s idle so clicking a candidate or repositioning cursor doesn't slice sentences
                 down = is_lbutton_down()
                 if mouse_flush and self._lbutton_prev and (not down):
                     with self._lock:
-                        has_pending = bool(self.words) and (now - self.last_activity_ts) >= 0.20
+                        has_pending = (
+                            bool(self.words)
+                            and len(self.text.strip()) >= 2
+                            and (now - self.last_activity_ts) >= 0.50
+                        )
                     if has_pending:
                         self.flush_to_staging("mouse_click")
                 self._lbutton_prev = down
@@ -233,13 +238,14 @@ class SentenceTracker:
     def append_punct(self, ch: str) -> dict[str, Any]:
         if ch in SENTENCE_END_CHARS:
             with self._lock:
-                if ch != "\n":
+                if ch != "\n" and self.text.strip():
                     self.text += ch
             self.flush_to_staging("enter" if ch == "\n" else "punct")
         elif ch in CLAUSE_PUNCT_CHARS:
             with self._lock:
-                self.text += ch
-                self.last_activity_ts = time.time()
+                if self.text.strip() and self.text[-1] not in CLAUSE_PUNCT_CHARS:
+                    self.text += ch
+                    self.last_activity_ts = time.time()
         return self.snapshot()
 
     def on_backspace(self, count: int = 1) -> dict[str, Any]:
@@ -274,7 +280,7 @@ class SentenceTracker:
             if not self.words:
                 self.text = ""
                 return None
-            text = self.text.strip()
+            text = self.text.strip().lstrip("，、,：:；;。！？!? ")
             words = list(self.words)
             scene = self.scene
             hwnd = self.active_hwnd
@@ -283,7 +289,7 @@ class SentenceTracker:
             self.text = ""
             self.last_activity_ts = 0.0
 
-        if reason == "reset":
+        if reason == "reset" or not text:
             return None
 
         if len(text) >= 2:
