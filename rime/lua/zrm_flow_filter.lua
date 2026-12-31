@@ -13,6 +13,14 @@ local QWERTY_ADJ = {
     z = "asx", x = "zsdc", c = "xdfv", v = "cfgb", b = "vghn", n = "bhjm", m = "njk",
 }
 
+-- 自然码前后鼻音韵母易混对（仅在偶数码韵母位 2 / 4 生效：en/eng, an/ang, in/ing, ian/iang, uan/uang, un/ong）
+local ZRM_NASAL_FINAL = {
+    f = "g", g = "f",
+    j = "h", h = "j",
+    b = "y", y = "bs", s = "y",
+    m = "d", r = "d", d = "mr",
+}
+
 local function utf8_len(s)
     if not s then return 0 end
     local _, n = s:gsub("[^\128-\191]", "")
@@ -21,6 +29,11 @@ end
 
 local function is_qwerty_adj(a, b)
     local row = QWERTY_ADJ[a]
+    return row ~= nil and row:find(b, 1, true) ~= nil
+end
+
+local function is_zrm_nasal_final(a, b)
+    local row = ZRM_NASAL_FINAL[a]
     return row ~= nil and row:find(b, 1, true) ~= nil
 end
 
@@ -50,6 +63,9 @@ local function match_typo_4(typed, target, key_confusions)
         end
         if is_qwerty_adj(wc, rc) then
             return true, 1.0, "qwerty_adj"
+        end
+        if role == "final" and is_zrm_nasal_final(wc, rc) then
+            return true, 0.95, "zrm_nasal"
         end
         return false, 0, nil
     elseif cnt == 2 and d2 == d1 + 1 then
@@ -97,13 +113,13 @@ local function find_semantic_typo(code, policy, live)
     -- 1. 实时语义预测候选（知识图谱 + 本地模型 Top-K）
     if live and type(live.l4_by_code) == "table" then
         for tcode, info in pairs(live.l4_by_code) do
-            if type(info) == "table" and (info.confidence or 0) >= 0.72 then
+            if type(info) == "table" and (info.confidence or 0) >= 0.55 then
                 consider(tcode, info.word, info.confidence, 1.4, true)
             end
         end
     end
 
-    -- 2. 个人高频词库兜底（常用词 / 专业词 / 词频 >= 3）
+    -- 2. 个人高频词库兜底（常用词 / 专业词 / 词频 >= 2）
     if type(policy.l4_whitelist) == "table" then
         for tcode, info in pairs(policy.l4_whitelist) do
             if type(info) == "table" then
@@ -120,7 +136,7 @@ local function find_semantic_typo(code, policy, live)
     end
     if type(policy.word_stats) == "table" then
         for tcode, info in pairs(policy.word_stats) do
-            if type(info) == "table" and (info.commits or 0) >= 3 and (info.confidence or 0) >= 0.75 then
+            if type(info) == "table" and (info.commits or 0) >= 2 and (info.confidence or 0) >= 0.65 then
                 consider(tcode, info.word, info.confidence, 0.90, false)
             end
         end
@@ -223,7 +239,11 @@ function M.func(input, env)
             yield(cand)
             if sem_word and sem_word ~= cand.text then
                 local first_is_full_2char = (utf8_len(cand.text) == 2) and ((cand._end - cand.start) == #code)
-                if sem_from_live or sem_personal_key or (not first_is_full_2char) then
+                local first_ws = type(policy.word_stats) == "table" and policy.word_stats[code] or nil
+                local first_familiar = (type(first_ws) == "table" and first_ws.word == cand.text and (first_ws.commits or 0) >= 2)
+                    or (type(policy.l4_whitelist) == "table" and type(policy.l4_whitelist[code]) == "table" and policy.l4_whitelist[code].word == cand.text)
+                    or (type(policy.domain_terms) == "table" and type(policy.domain_terms[code]) == "table" and policy.domain_terms[code].word == cand.text)
+                if sem_from_live or sem_personal_key or (not first_is_full_2char) or (not first_familiar) then
                     state.semantic_typo_offer = {
                         code = code,
                         word = sem_word,

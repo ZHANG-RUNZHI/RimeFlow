@@ -211,7 +211,7 @@ class LocalAIPredictor:
 
         # Phase 1: Instant <0.3ms Personal Knowledge Graph Spreading Activation!
         t0 = time.perf_counter()
-        graph_hits = self.graph.activate(words, scene=scene, limit=10, prev_words=pwords)
+        graph_hits = self.graph.activate(words, scene=scene, limit=18, prev_words=pwords)
         graph_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         if sync:
@@ -240,7 +240,7 @@ class LocalAIPredictor:
                 txt, words, pwords, scene = job
                 try:
                     t0 = time.perf_counter()
-                    graph_hits = self.graph.activate(words, scene=scene, limit=10, prev_words=pwords)
+                    graph_hits = self.graph.activate(words, scene=scene, limit=18, prev_words=pwords)
                     graph_ms = round((time.perf_counter() - t0) * 1000, 2)
                     llm_words, llm_ms, provider = self._run_ollama_phase(txt, scene)
                     if llm_words:
@@ -296,7 +296,7 @@ class LocalAIPredictor:
             "stream": False,
             "keep_alive": keep_alive,
             "logprobs": True,
-            "top_logprobs": 20,
+            "top_logprobs": 30,
             "options": opts,
         }
         try:

@@ -204,7 +204,7 @@ end
 
 function M.get_live_predictions()
     local now = os.clock()
-    if (now - last_pred_check) >= 0.12 then
+    if (now - last_pred_check) >= 0.05 then
         last_pred_check = now
         local dir, s = M.get_data_dir(), sep()
         local disk_ver = nil

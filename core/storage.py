@@ -46,6 +46,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "l2_auto_commit": True,
     "l2_auto_promote": False,
     "auto_push_5th_key": True,
+    "single_push_enabled": True,
+    "pseudo_split_enabled": True,
+    "single_push_min_commits": 3,
+    "single_push_min_ratio": 0.75,
     "auto_commit_threshold": 0.90,
     "auto_commit_typo": False,
     "semantic_typo_enabled": True,
@@ -257,6 +261,29 @@ class FlowStorage:
                     hits INTEGER DEFAULT 1,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (pos_role, wrong_key, right_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS single_push_rules (
+                    code TEXT PRIMARY KEY,
+                    word TEXT NOT NULL,
+                    mode TEXT NOT NULL, -- 'allow' | 'block'
+                    source TEXT DEFAULT 'user',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS single_push_exemptions (
+                    prefix3 TEXT PRIMARY KEY,
+                    hits INTEGER DEFAULT 1,
+                    source TEXT DEFAULT 'auto',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pseudo_split_rules (
+                    code4 TEXT PRIMARY KEY,
+                    head_word TEXT NOT NULL,
+                    hits INTEGER DEFAULT 1,
+                    source TEXT DEFAULT 'auto',
+                    updated_at REAL NOT NULL
                 );
                 """
             )
@@ -827,6 +854,9 @@ class FlowStorage:
                 "l68_rules",
                 "typo_rules",
                 "key_confusions",
+                "single_push_rules",
+                "single_push_exemptions",
+                "pseudo_split_rules",
                 "metrics",
             ):
                 self._conn.execute(f"DELETE FROM {tbl}")
@@ -967,6 +997,101 @@ class FlowStorage:
                 "DELETE FROM key_confusions WHERE pos_role = ? AND wrong_key = ? AND right_key = ?",
                 (pos_role, wrong_key.strip().lower(), right_key.strip().lower()),
             )
+            self._conn.commit()
+
+    # ---------- Single-Char Push (Layer 1) & Pseudo-Split (Layer 2) ----------
+    def upsert_single_push_rule(self, code: str, word: str = "", mode: str = "allow", source: str = "user") -> bool:
+        c = (code or "").strip().lower()
+        w = (word or "").strip()
+        m = mode if mode in ("allow", "block") else "allow"
+        if len(c) != 2 or not c.isalpha():
+            return False
+        if m == "allow" and len(w) != 1:
+            return False
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO single_push_rules (code, word, mode, source, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (c, w, m, source, time.time()),
+            )
+            self._conn.commit()
+        return True
+
+    def delete_single_push_rule(self, code: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM single_push_rules WHERE code = ?", ((code or "").strip().lower(),))
+            self._conn.commit()
+
+    def list_single_push_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM single_push_rules ORDER BY mode, updated_at DESC").fetchall()]
+
+    def record_single_push_exemption(self, prefix3: str, source: str = "auto") -> bool:
+        p3 = (prefix3 or "").strip().lower()
+        if len(p3) != 3 or not p3.isalpha():
+            return False
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO single_push_exemptions (prefix3, hits, source, updated_at)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(prefix3) DO UPDATE SET
+                    hits = single_push_exemptions.hits + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (p3, source, time.time()),
+            )
+            self._conn.commit()
+        return True
+
+    def delete_single_push_exemption(self, prefix3: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM single_push_exemptions WHERE prefix3 = ?", ((prefix3 or "").strip().lower(),))
+            self._conn.commit()
+
+    def list_single_push_exemptions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM single_push_exemptions ORDER BY hits DESC, updated_at DESC").fetchall()]
+
+    def record_pseudo_split(self, code4: str, head_word: str, source: str = "auto") -> bool:
+        c4 = (code4 or "").strip().lower()
+        hw = (head_word or "").strip()
+        if len(c4) != 4 or not c4.isalpha() or len(hw) != 1:
+            return False
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pseudo_split_rules (code4, head_word, hits, source, updated_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(code4) DO UPDATE SET
+                    head_word = excluded.head_word,
+                    hits = pseudo_split_rules.hits + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (c4, hw, source, time.time()),
+            )
+            self._conn.commit()
+        return True
+
+    def delete_pseudo_split(self, code4: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM pseudo_split_rules WHERE code4 = ?", ((code4 or "").strip().lower(),))
+            self._conn.commit()
+
+    def list_pseudo_splits(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute("SELECT * FROM pseudo_split_rules ORDER BY hits DESC, updated_at DESC").fetchall()]
+
+    def penalize_accidental_word_stat(self, code: str, wrong_word: str) -> None:
+        c = (code or "").strip().lower()
+        w = (wrong_word or "").strip()
+        if not c or not w:
+            return
+        with self._lock:
+            self._conn.execute(
+                "UPDATE word_stats SET commits = MAX(0, commits - 2), streak = 0, auto_rejects = auto_rejects + 1 WHERE code = ? AND word = ?",
+                (c, w),
+            )
+            self._conn.execute("DELETE FROM word_stats WHERE code = ? AND word = ? AND commits <= 0", (c, w))
             self._conn.commit()
 
     # ---------- Graph Persistence ----------

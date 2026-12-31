@@ -26,6 +26,13 @@ QWERTY_ADJ: dict[str, str] = {
     "z": "asx", "x": "zsdc", "c": "xdfv", "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
 }
 
+ZRM_NASAL_FINAL: dict[str, str] = {
+    "f": "g", "g": "f",
+    "j": "h", "h": "j",
+    "b": "y", "y": "bs", "s": "y",
+    "m": "d", "r": "d", "d": "mr",
+}
+
 
 def _match_typo_4(typed: str, target: str, key_confusions: dict[str, int] | None) -> tuple[bool, float, str]:
     if len(typed) != 4 or len(target) != 4 or typed == target:
@@ -39,6 +46,8 @@ def _match_typo_4(typed: str, target: str, key_confusions: dict[str, int] | None
             return True, 2.0, "personal_key"
         if rc in QWERTY_ADJ.get(wc, ""):
             return True, 1.0, "qwerty_adj"
+        if role == "final" and rc in ZRM_NASAL_FINAL.get(wc, ""):
+            return True, 0.95, "zrm_nasal"
         return False, 0.0, ""
     if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
         i, j = diffs[0], diffs[1]
@@ -256,7 +265,13 @@ class FlowSandbox:
                     sw, scode, from_live, is_pk = sem
                     if cands and cands[0]["text"] != sw:
                         first_is_full_2char = (len(cands[0]["text"]) == 2 and cands[0]["full_match"] and cands[0]["type"] in ("dict", "domain", "l4_live"))
-                        if from_live or is_pk or (not first_is_full_2char):
+                        first_ws = (pol.get("word_stats") or {}).get(code)
+                        first_familiar = bool(
+                            (isinstance(first_ws, dict) and first_ws.get("word") == cands[0]["text"] and int(first_ws.get("commits", 0)) >= 2)
+                            or ((pol.get("l4_whitelist") or {}).get(code, {}).get("word") == cands[0]["text"])
+                            or ((pol.get("domain_terms") or {}).get(code, {}).get("word") == cands[0]["text"])
+                        )
+                        if from_live or is_pk or (not first_is_full_2char) or (not first_familiar):
                             cands = [c for c in cands if c["text"] != sw]
                             cands.insert(
                                 1,
@@ -296,14 +311,14 @@ class FlowSandbox:
 
         if live:
             for tcode, info in (live.get("l4_by_code") or {}).items():
-                if isinstance(info, dict) and float(info.get("confidence", 0)) >= 0.72:
+                if isinstance(info, dict) and float(info.get("confidence", 0)) >= 0.55:
                     consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.78)), 1.4, True)
         for src_map, mult in ((pol.get("l4_whitelist") or {}, 0.95), (pol.get("domain_terms") or {}, 0.95)):
             for tcode, info in src_map.items():
                 if isinstance(info, dict):
                     consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.90)), mult, False)
         for tcode, info in (pol.get("word_stats") or {}).items():
-            if isinstance(info, dict) and int(info.get("commits", 0)) >= 3 and float(info.get("confidence", 0)) >= 0.75:
+            if isinstance(info, dict) and int(info.get("commits", 0)) >= 2 and float(info.get("confidence", 0)) >= 0.65:
                 consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.80)), 0.90, False)
 
         return (best[1], best[2], best[3], best[4]) if best else None
@@ -591,8 +606,76 @@ class FlowSandbox:
                 self.page = (self.page + 1) if nxt < len(cands) else 0
                 return self.snapshot(pol)
 
+        # Layer 1 Single-Char Push: 2-key high-purity single char pushes on 3rd key unless prefix3 is protected
+        if len(self.composing) == 2 and cfg.get("single_push_enabled", True) and (not self.normal_4key_lock) and re.fullmatch(r"[a-z]", k):
+            sp = (pol.get("single_push_map") or {}).get(self.composing)
+            if isinstance(sp, dict) and len(str(sp.get("word", ""))) == 1:
+                p3 = self.composing + k
+                live = self.local_ai.get_current() if cfg.get("local_ai_enabled", True) else None
+                live_l4 = (live.get("l4_by_code") or {}) if isinstance(live, dict) else {}
+                is_exempt = bool((pol.get("single_push_exemptions") or {}).get(p3)) or any(
+                    isinstance(lc, str) and lc.startswith(p3) for lc in live_l4.keys()
+                )
+                if not is_exempt and cands:
+                    sp_w = str(sp["word"])
+                    commit_w = sp_w if any(c["text"] == sp_w for c in cands[:3]) else (cands[0]["text"] if len(cands[0]["text"]) == 1 else "")
+                    if commit_w:
+                        self._commit_normal(self.composing, commit_w, 0, True, False, True)
+                        self.composing = k
+                        self.page = 0
+                        self.last_action = f"单字顶功「{commit_w}」"
+                        return self.snapshot()
+
         if len(self.composing) in (4, 6, 8) and cfg.get("auto_push_5th_key", True) and re.fullmatch(r"[a-z]", k):
             is_l68_prefix = bool((pol.get("l68_prefixes") or {}).get(self.composing))
+            # Layer 2 Pseudo-Split Fallback: split unfamiliar 4-key pseudo-word (e.g. zoyi=座椅 + t -> 做 + yit)
+            if len(self.composing) == 4 and (not is_l68_prefix) and cfg.get("pseudo_split_enabled", True) and (not self.normal_4key_lock) and cands:
+                c0 = cands[0]
+                if len(c0["text"]) == 2:
+                    live = self.local_ai.get_current() if cfg.get("local_ai_enabled", True) else None
+                    live_l4 = (live.get("l4_by_code") or {}) if isinstance(live, dict) else {}
+                    live_l2 = (live.get("l2_by_code") or {}) if isinstance(live, dict) else {}
+                    protected4 = (
+                        ((pol.get("l4_whitelist") or {}).get(self.composing, {}).get("word") == c0["text"])
+                        or ((pol.get("domain_terms") or {}).get(self.composing, {}).get("word") == c0["text"])
+                        or (live_l4.get(self.composing, {}).get("word") == c0["text"])
+                    )
+                    if not protected4:
+                        split_head = ""
+                        ps = (pol.get("pseudo_split_map") or {}).get(self.composing)
+                        if isinstance(ps, dict) and len(str(ps.get("head_word", ""))) == 1:
+                            split_head = str(ps["head_word"])
+                        else:
+                            ws4 = (pol.get("word_stats") or {}).get(self.composing)
+                            c0_familiar = isinstance(ws4, dict) and ws4.get("word") == c0["text"] and int(ws4.get("commits", 0)) >= 1
+                            if not c0_familiar:
+                                c2_h = self.composing[:2]
+                                p3_t = self.composing[2:] + k
+                                from_live_h = False
+                                cand_h = ""
+                                if isinstance(live_l2.get(c2_h), dict) and len(str(live_l2[c2_h].get("word", ""))) == 1:
+                                    cand_h = str(live_l2[c2_h]["word"])
+                                    from_live_h = True
+                                elif isinstance((pol.get("single_push_map") or {}).get(c2_h), dict):
+                                    cand_h = str(pol["single_push_map"][c2_h].get("word", ""))
+                                elif isinstance((pol.get("word_stats") or {}).get(c2_h), dict):
+                                    ws2 = pol["word_stats"][c2_h]
+                                    if len(str(ws2.get("word", ""))) == 1 and int(ws2.get("commits", 0)) >= 3:
+                                        cand_h = str(ws2["word"])
+                                tail_known = bool((pol.get("tail_prefixes3") or {}).get(p3_t)) or any(
+                                    isinstance(lc, str) and lc.startswith(p3_t) for lc in live_l4.keys()
+                                )
+                                if len(cand_h) == 1 and (tail_known or from_live_h):
+                                    split_head = cand_h
+                        if split_head:
+                            head_code = self.composing[:2]
+                            tail3 = self.composing[2:] + k
+                            self._commit_normal(head_code, split_head, 0, True, False, True)
+                            self.composing = tail3
+                            self.page = 0
+                            self.last_action = f"伪词拆解顶功「{split_head}」→ 保留 {tail3}"
+                            return self.snapshot()
+
             has_real_word = bool(
                 cands
                 and cands[0]["full_match"]

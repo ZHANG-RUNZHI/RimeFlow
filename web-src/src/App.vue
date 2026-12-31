@@ -689,82 +689,268 @@
 
         <!-- ==================== PAGE 5: L2 RULES ==================== -->
         <div v-show="page === 'l2'" class="page-panel">
-          <a-card class="full-card" title="二码单字规则">
-            <a-space class="toolbar-row" wrap>
-              <a-input v-model="newL2.prev_word" placeholder="上文词（如 输入）" style="width: 156px" />
-              <a-input v-model="newL2.word" placeholder="单字（如 法）" style="width: 128px" />
-              <a-input v-model="newL2.trigger_code" placeholder="二码（留空自动生成）" style="width: 170px" />
-              <a-button type="primary" @click="addL2">添加</a-button>
-            </a-space>
+          <a-card class="full-card" title="二码单字与单字顶功">
+            <a-tabs v-model:active-key="l2Tab" :animation="false" class="fill-tabs">
+              <a-tab-pane key="context" :title="`上下文尾单字 (${l2Rules.length})`">
+                <a-space class="toolbar-row" wrap>
+                  <a-input v-model="newL2.prev_word" placeholder="上文词（如 输入）" style="width: 156px" />
+                  <a-input v-model="newL2.word" placeholder="单字（如 法）" style="width: 128px" />
+                  <a-input v-model="newL2.trigger_code" placeholder="二码（留空自动生成）" style="width: 170px" />
+                  <a-button type="primary" @click="addL2">添加</a-button>
+                </a-space>
 
-            <div class="table-fill">
-              <a-table
-                :data="l2Rules"
-                :bordered="false"
-                :pagination="tablePagination"
-                :scroll="{ y: '100%' }"
-                :scrollbar="true"
-                row-key="rule_key"
-                size="medium"
+                <div class="table-fill">
+                  <a-table
+                    :data="l2Rules"
+                    :bordered="false"
+                    :pagination="tablePagination"
+                    :scroll="{ y: '100%' }"
+                    :scrollbar="true"
+                    row-key="rule_key"
+                    size="medium"
+                  >
+                    <template #columns>
+                      <a-table-column title="上文词">
+                        <template #cell="{ record }"><strong>{{ record.prev_word }}</strong></template>
+                      </a-table-column>
+                      <a-table-column title="二码" :width="104">
+                        <template #cell="{ record }">
+                          <span class="code-pill">{{ record.trigger_code }}</span>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="单字" :width="96">
+                        <template #cell="{ record }"><strong>{{ record.word }}</strong></template>
+                      </a-table-column>
+                      <a-table-column title="状态" :width="104">
+                        <template #cell="{ record }">
+                          <a-tag
+                            class="tag-md"
+                            :color="
+                              record.status === 'active' ? 'green' : record.status === 'pending' ? 'orangered' : 'gray'
+                            "
+                          >
+                            {{ record.status === "active" ? "生效" : record.status === "pending" ? "待确认" : "已暂停" }}
+                          </a-tag>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="来源" :width="120">
+                        <template #cell="{ record }">
+                          <span style="color: #4e5969; white-space: nowrap">{{ sourceLabel(record.source) }}</span>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="操作" :width="148">
+                        <template #cell="{ record }">
+                          <div class="fb-actions">
+                            <a-button
+                              v-if="record.status !== 'active'"
+                              class="tbl-btn"
+                              size="mini"
+                              status="success"
+                              @click="setL2Status(record.rule_key, 'active')"
+                            >
+                              启用
+                            </a-button>
+                            <a-button
+                              v-else
+                              class="tbl-btn"
+                              size="mini"
+                              @click="setL2Status(record.rule_key, 'downgraded')"
+                            >
+                              暂停
+                            </a-button>
+                            <a-button class="tbl-btn" size="mini" status="danger" @click="delL2(record.rule_key)">
+                              删除
+                            </a-button>
+                          </div>
+                        </template>
+                      </a-table-column>
+                    </template>
+                  </a-table>
+                </div>
+              </a-tab-pane>
+
+              <a-tab-pane key="single_push" :title="`单字顶功 (${singlePushOverview.length})`">
+                <a-space class="toolbar-row" wrap>
+                  <a-input v-model="newSinglePush.word" placeholder="单字（如 了）" style="width: 120px" />
+                  <a-input v-model="newSinglePush.code" placeholder="二码（留空自动生成）" style="width: 168px" />
+                  <a-select v-model="newSinglePush.mode" style="width: 112px">
+                    <a-option value="allow">启用顶功</a-option>
+                    <a-option value="block">禁止顶功</a-option>
+                  </a-select>
+                  <a-button type="primary" @click="addSinglePush">保存</a-button>
+                </a-space>
+
+                <div class="table-fill">
+                  <a-table
+                    :data="singlePushOverview"
+                    :bordered="false"
+                    :pagination="tablePagination"
+                    :scroll="{ y: '100%' }"
+                    :scrollbar="true"
+                    row-key="code"
+                    size="medium"
+                  >
+                    <template #columns>
+                      <a-table-column title="二码" :width="92">
+                        <template #cell="{ record }">
+                          <span class="code-pill">{{ record.code }}</span>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="单字" :width="84">
+                        <template #cell="{ record }"><strong>{{ record.word || "—" }}</strong></template>
+                      </a-table-column>
+                      <a-table-column title="单字率" :width="96">
+                        <template #cell="{ record }">
+                          {{ Math.round((record.ratio || 0) * 100) }}%
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="单字 / 组词" :width="110">
+                        <template #cell="{ record }">
+                          {{ record.commits }} / {{ record.word_collisions }}
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="碰撞保护前缀">
+                        <template #cell="{ record }">
+                          <a-space v-if="record.exemptions?.length" size="mini" wrap>
+                            <span v-for="p in record.exemptions" :key="p" class="code-pill">{{ p }}</span>
+                          </a-space>
+                          <span v-else style="color: #86909c">无冲突</span>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="状态" :width="96">
+                        <template #cell="{ record }">
+                          <a-tag class="tag-md" :color="record.active ? 'green' : 'gray'">
+                            {{ record.active ? "生效" : "已屏蔽" }}
+                          </a-tag>
+                        </template>
+                      </a-table-column>
+                      <a-table-column title="操作" :width="148">
+                        <template #cell="{ record }">
+                          <div class="fb-actions">
+                            <a-button
+                              v-if="record.active"
+                              class="tbl-btn"
+                              size="mini"
+                              @click="toggleSinglePush(record, 'block')"
+                            >
+                              屏蔽
+                            </a-button>
+                            <a-button
+                              v-else
+                              class="tbl-btn"
+                              size="mini"
+                              status="success"
+                              @click="toggleSinglePush(record, 'allow')"
+                            >
+                              启用
+                            </a-button>
+                            <a-button
+                              v-if="record.mode !== 'auto'"
+                              class="tbl-btn"
+                              size="mini"
+                              status="danger"
+                              @click="delSinglePush(record.code)"
+                            >
+                              还原
+                            </a-button>
+                          </div>
+                        </template>
+                      </a-table-column>
+                    </template>
+                  </a-table>
+                </div>
+              </a-tab-pane>
+
+              <a-tab-pane
+                key="pseudo_split"
+                :title="`伪词拆解与前缀保护 (${pseudoSplits.length + singlePushExemptions.length})`"
               >
-                <template #columns>
-                  <a-table-column title="上文词">
-                    <template #cell="{ record }"><strong>{{ record.prev_word }}</strong></template>
-                  </a-table-column>
-                  <a-table-column title="二码" :width="104">
-                    <template #cell="{ record }">
-                      <span class="code-pill">{{ record.trigger_code }}</span>
-                    </template>
-                  </a-table-column>
-                  <a-table-column title="单字" :width="96">
-                    <template #cell="{ record }"><strong>{{ record.word }}</strong></template>
-                  </a-table-column>
-                  <a-table-column title="状态" :width="104">
-                    <template #cell="{ record }">
-                      <a-tag
-                        class="tag-md"
-                        :color="
-                          record.status === 'active' ? 'green' : record.status === 'pending' ? 'orangered' : 'gray'
-                        "
+                <div class="grid-2-fill">
+                  <div class="page-panel">
+                    <a-space class="toolbar-row" wrap>
+                      <a-input v-model="newPseudoSplit.code4" placeholder="误组四码（如 zoyi）" style="width: 152px" />
+                      <a-input v-model="newPseudoSplit.head_word" placeholder="拆出首字（如 做）" style="width: 140px" />
+                      <a-button type="primary" @click="addPseudoSplit">添加拆解</a-button>
+                    </a-space>
+                    <div class="table-fill">
+                      <a-table
+                        :data="pseudoSplits"
+                        :bordered="false"
+                        :pagination="tablePagination"
+                        :scroll="{ y: '100%' }"
+                        :scrollbar="true"
+                        row-key="code4"
+                        size="medium"
                       >
-                        {{ record.status === "active" ? "生效" : record.status === "pending" ? "待确认" : "已暂停" }}
-                      </a-tag>
-                    </template>
-                  </a-table-column>
-                  <a-table-column title="来源" :width="120">
-                    <template #cell="{ record }">
-                      <span style="color: #4e5969; white-space: nowrap">{{ sourceLabel(record.source) }}</span>
-                    </template>
-                  </a-table-column>
-                  <a-table-column title="操作" :width="148">
-                    <template #cell="{ record }">
-                      <div class="fb-actions">
-                        <a-button
-                          v-if="record.status !== 'active'"
-                          class="tbl-btn"
-                          size="mini"
-                          status="success"
-                          @click="setL2Status(record.rule_key, 'active')"
-                        >
-                          启用
-                        </a-button>
-                        <a-button
-                          v-else
-                          class="tbl-btn"
-                          size="mini"
-                          @click="setL2Status(record.rule_key, 'downgraded')"
-                        >
-                          暂停
-                        </a-button>
-                        <a-button class="tbl-btn" size="mini" status="danger" @click="delL2(record.rule_key)">
-                          删除
-                        </a-button>
-                      </div>
-                    </template>
-                  </a-table-column>
-                </template>
-              </a-table>
-            </div>
+                        <template #columns>
+                          <a-table-column title="误组四码" :width="104">
+                            <template #cell="{ record }">
+                              <span class="code-pill">{{ record.code4 }}</span>
+                            </template>
+                          </a-table-column>
+                          <a-table-column title="拆出首字" :width="96">
+                            <template #cell="{ record }"><strong>{{ record.head_word }}</strong></template>
+                          </a-table-column>
+                          <a-table-column title="次数" data-index="hits" :width="72" />
+                          <a-table-column title="来源">
+                            <template #cell="{ record }">{{ sourceLabel(record.source) }}</template>
+                          </a-table-column>
+                          <a-table-column title="操作" :width="80">
+                            <template #cell="{ record }">
+                              <a-button class="tbl-btn" size="mini" status="danger" @click="delPseudoSplit(record.code4)">
+                                删除
+                              </a-button>
+                            </template>
+                          </a-table-column>
+                        </template>
+                      </a-table>
+                    </div>
+                  </div>
+
+                  <div class="page-panel">
+                    <a-space class="toolbar-row" wrap>
+                      <a-input v-model="newExemptionPrefix" placeholder="保护三码前缀（如 ley）" style="width: 176px" />
+                      <a-button type="primary" @click="addExemption">添加保护</a-button>
+                    </a-space>
+                    <div class="table-fill">
+                      <a-table
+                        :data="singlePushExemptions"
+                        :bordered="false"
+                        :pagination="tablePagination"
+                        :scroll="{ y: '100%' }"
+                        :scrollbar="true"
+                        row-key="prefix3"
+                        size="medium"
+                      >
+                        <template #columns>
+                          <a-table-column title="保护前缀" :width="104">
+                            <template #cell="{ record }">
+                              <span class="code-pill">{{ record.prefix3 }}</span>
+                            </template>
+                          </a-table-column>
+                          <a-table-column title="触发次数" data-index="hits" :width="92" />
+                          <a-table-column title="来源">
+                            <template #cell="{ record }">{{ sourceLabel(record.source) }}</template>
+                          </a-table-column>
+                          <a-table-column title="操作" :width="80">
+                            <template #cell="{ record }">
+                              <a-button
+                                class="tbl-btn"
+                                size="mini"
+                                status="danger"
+                                @click="delExemption(record.prefix3)"
+                              >
+                                删除
+                              </a-button>
+                            </template>
+                          </a-table-column>
+                        </template>
+                      </a-table>
+                    </div>
+                  </div>
+                </div>
+              </a-tab-pane>
+            </a-tabs>
           </a-card>
         </div>
 
@@ -1171,6 +1357,14 @@
 
               <div>
                 <div class="setting-row">
+                  <span>高频单字三码顶功</span>
+                  <a-switch v-model="form.single_push_enabled" />
+                </div>
+                <div class="setting-row">
+                  <span>五码伪词拆解兜底</span>
+                  <a-switch v-model="form.pseudo_split_enabled" />
+                </div>
+                <div class="setting-row">
                   <span>唯一候选自动上屏</span>
                   <a-switch v-model="form.l4_unique_auto_commit" />
                 </div>
@@ -1352,6 +1546,7 @@ const CRUMB_MAP = {
 const collapsed = ref(false);
 const page = ref("sandbox");
 const graphTab = ref("viz");
+const l2Tab = ref("context");
 const typoTab = ref("words");
 const currentCrumbs = computed(() => CRUMB_MAP[page.value] || ["输入测试"]);
 
@@ -1391,6 +1586,8 @@ const form = reactive({
   l2_auto_commit: true,
   l2_auto_promote: false,
   auto_push_5th_key: true,
+  single_push_enabled: true,
+  pseudo_split_enabled: true,
   semantic_typo_enabled: true,
   l4_unique_auto_commit: true,
   mouse_click_flush: true,
@@ -1402,6 +1599,9 @@ const form = reactive({
 
 const newEdge = reactive({ src: "", dst: "", edge_type: "topic" });
 const newL2 = reactive({ prev_word: "", word: "", trigger_code: "" });
+const newSinglePush = reactive({ word: "", code: "", mode: "allow" });
+const newPseudoSplit = reactive({ code4: "", head_word: "" });
+const newExemptionPrefix = ref("");
 const newL4 = reactive({ word: "", code: "", mode: "whitelist" });
 const newL68 = reactive({ word: "", code: "" });
 const newBlCode = ref("");
@@ -1423,6 +1623,9 @@ const blacklistRules = computed(() => l4Rules.value.filter((r) => r.mode === "bl
 const l68Rules = computed(() => state.value.l68_rules || []);
 const typos = computed(() => state.value.typos || []);
 const keyConfusions = computed(() => state.value.key_confusions || []);
+const singlePushOverview = computed(() => state.value.single_push_overview || []);
+const singlePushExemptions = computed(() => state.value.single_push_exemptions || []);
+const pseudoSplits = computed(() => state.value.pseudo_splits || []);
 const reports = computed(() => state.value.reports || []);
 
 const pendingStgCount = computed(() => state.value.pending_staging_count || 0);
@@ -1677,11 +1880,16 @@ function sourceLabel(s) {
   return (
     {
       user_locked: "手动添加",
+      user: "手动添加",
       manual: "手动添加",
       dashboard: "控制台",
       cloud_ai: "云端分析",
       local_ai: "本地模型",
       auto_promoted: "自动学习",
+      auto: "自动统计",
+      stats: "词频统计",
+      retype_learned: "退格学习",
+      undo_learned: "撤回学习",
       semantic_typo: "语义纠错",
       habit: "个人习惯",
       feedback: "上屏反馈",
@@ -1733,6 +1941,68 @@ async function setL2Status(rule_key, status) {
 
 async function delL2(rk) {
   await api("/api/l2-rules/" + encodeURIComponent(rk), { method: "DELETE" });
+  refresh();
+}
+
+async function addSinglePush() {
+  const res = await api("/api/single-push", { method: "POST", body: JSON.stringify(newSinglePush) });
+  if (res.ok) {
+    newSinglePush.word = newSinglePush.code = "";
+    Message.success("已更新单字顶功规则");
+    refresh();
+  } else {
+    Message.error(res.error || "保存失败");
+  }
+}
+
+async function toggleSinglePush(rec, mode) {
+  const res = await api("/api/single-push", {
+    method: "POST",
+    body: JSON.stringify({ code: rec.code, word: rec.word || "", mode }),
+  });
+  if (res.ok) {
+    Message.success(mode === "block" ? "已屏蔽该单字顶功" : "已启用该单字顶功");
+    refresh();
+  }
+}
+
+async function delSinglePush(code) {
+  await api("/api/single-push/" + encodeURIComponent(code), { method: "DELETE" });
+  Message.success("已恢复自动统计");
+  refresh();
+}
+
+async function addPseudoSplit() {
+  const res = await api("/api/pseudo-splits", { method: "POST", body: JSON.stringify(newPseudoSplit) });
+  if (res.ok) {
+    newPseudoSplit.code4 = newPseudoSplit.head_word = "";
+    Message.success("已添加伪词拆解规则");
+    refresh();
+  } else {
+    Message.error(res.error || "请填写4码与1字首字");
+  }
+}
+
+async function delPseudoSplit(code4) {
+  await api("/api/pseudo-splits/" + encodeURIComponent(code4), { method: "DELETE" });
+  refresh();
+}
+
+async function addExemption() {
+  const p3 = newExemptionPrefix.value.trim();
+  if (!p3) return;
+  const res = await api("/api/single-push-exemptions", { method: "POST", body: JSON.stringify({ prefix3: p3 }) });
+  if (res.ok) {
+    newExemptionPrefix.value = "";
+    Message.success("已添加碰撞保护前缀");
+    refresh();
+  } else {
+    Message.error("请输入 3 位字母前缀");
+  }
+}
+
+async function delExemption(p3) {
+  await api("/api/single-push-exemptions/" + encodeURIComponent(p3), { method: "DELETE" });
   refresh();
 }
 

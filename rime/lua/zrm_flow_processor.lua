@@ -290,6 +290,87 @@ local function evaluate_l68(code, seg, policy, cfg)
     return false
 end
 
+local function live_has_prefix(live, p3)
+    if not live or type(live.l4_by_code) ~= "table" or #p3 ~= 3 then
+        return false
+    end
+    for k, _ in pairs(live.l4_by_code) do
+        if type(k) == "string" and k:sub(1, 3) == p3 then
+            return true
+        end
+    end
+    return false
+end
+
+-- 第二层兜底：第 5 码落键时检测 4 码伪词（如 zoyi=座椅），满足条件则拆成「2码单字顶出 + 后3码留框」
+local function try_pseudo_split_2_plus_3(inp, repr, seg, policy, cfg)
+    if #inp ~= 4 or (not cfg.pseudo_split_enabled) or state.is_normal_4key_locked() then
+        return nil
+    end
+    local cands = top_candidates(seg, 1)
+    if #cands == 0 then return nil end
+    local c0 = cands[1]
+    if is_pure_ascii(c0.text) or utf8_len(c0.text) ~= 2 then
+        return nil
+    end
+    local live = cfg.local_ai_enabled and ipc.get_live_predictions() or nil
+    if type(policy.l4_whitelist) == "table" and type(policy.l4_whitelist[inp]) == "table" and policy.l4_whitelist[inp].word == c0.text then
+        return nil
+    end
+    if type(policy.domain_terms) == "table" and type(policy.domain_terms[inp]) == "table" and policy.domain_terms[inp].word == c0.text then
+        return nil
+    end
+    if live and type(live.l4_by_code) == "table" and type(live.l4_by_code[inp]) == "table" and live.l4_by_code[inp].word == c0.text then
+        return nil
+    end
+
+    -- 路径 1：已从退格重打中沉淀的伪词拆解规则（如 zoyi -> 做）
+    if type(policy.pseudo_split_map) == "table" and type(policy.pseudo_split_map[inp]) == "table" then
+        local hw = policy.pseudo_split_map[inp].head_word
+        if hw and utf8_len(hw) == 1 then
+            return hw
+        end
+    end
+
+    -- 路径 2：零样本语义/词频伪词检测（首候选对当前用户完全陌生 + 前 2 码是常用单字 + 后 3 码像真实新词）
+    local ws4 = type(policy.word_stats) == "table" and policy.word_stats[inp] or nil
+    if type(ws4) == "table" and ws4.word == c0.text and (ws4.commits or 0) >= 1 then
+        return nil
+    end
+
+    local c2_head = inp:sub(1, 2)
+    local p3_tail = inp:sub(3, 4) .. repr
+    local head_word = nil
+    local from_live_head = false
+
+    if live and type(live.l2_by_code) == "table" and type(live.l2_by_code[c2_head]) == "table" then
+        local hw = live.l2_by_code[c2_head].word
+        if hw and utf8_len(hw) == 1 then
+            head_word = hw
+            from_live_head = true
+        end
+    end
+    if not head_word and type(policy.single_push_map) == "table" and type(policy.single_push_map[c2_head]) == "table" then
+        head_word = policy.single_push_map[c2_head].word
+    end
+    if not head_word and type(policy.word_stats) == "table" and type(policy.word_stats[c2_head]) == "table" then
+        local ws2 = policy.word_stats[c2_head]
+        if ws2.word and utf8_len(ws2.word) == 1 and (ws2.commits or 0) >= 3 then
+            head_word = ws2.word
+        end
+    end
+    if not head_word or utf8_len(head_word) ~= 1 then
+        return nil
+    end
+
+    local tail_known = (type(policy.tail_prefixes3) == "table" and policy.tail_prefixes3[p3_tail] == true)
+        or live_has_prefix(live, p3_tail)
+    if tail_known or from_live_head then
+        return head_word
+    end
+    return nil
+end
+
 local function emit_correction_if_pending(raw_code, text)
     local pc = state.pending_correction
     if pc and (os.clock() - pc.clock) <= config.correction_pair_sec then
@@ -339,6 +420,15 @@ function M.init(env)
                     context_before = prev,
                     context_window = state.context_window(),
                 })
+                if #low_code == 2 or #low_code == 4 then
+                    state.last_normal_commit = {
+                        code = low_code,
+                        word = text,
+                        char_len = utf8_len(text),
+                        context_before = prev,
+                        clock = os.clock(),
+                    }
+                end
             end
         end
         state.semantic_typo_offer = nil
@@ -490,6 +580,17 @@ function M.func(key, env)
         elseif repr == "comma" then
             ipc.append_event({ type = "sentence_boundary", char = "，" })
         elseif repr == "BackSpace" then
+            local nc = state.last_normal_commit
+            if nc and (os.clock() - nc.clock) <= 4.0 then
+                state.pending_correction = {
+                    event_id = "",
+                    code = nc.code,
+                    word = nc.word,
+                    context_before = nc.context_before,
+                    clock = os.clock(),
+                }
+                state.last_normal_commit = nil
+            end
             ipc.append_event({ type = "raw_backspace", count = 1 })
         end
         return kNoop
@@ -535,6 +636,15 @@ function M.func(key, env)
                             context_before = prev,
                             context_window = state.context_window(),
                         })
+                        if #inp == 2 or #inp == 4 then
+                            state.last_normal_commit = {
+                                code = inp:lower(),
+                                word = committed,
+                                char_len = utf8_len(committed),
+                                context_before = prev,
+                                clock = os.clock(),
+                            }
+                        end
                     end
                     state.last_input_seen = ""
                 else
@@ -548,13 +658,107 @@ function M.func(key, env)
         end
     end
 
+    -- B1.5 第一层单字顶功：高纯度 2 码单字（如 le->了、de->的、he->和、ge->个、ba->把）敲第 3 码条件顶功
+    -- 仅当「前2码 + 第3码」不命中常用两字词碰撞保护前缀且实时预测无该前缀词时触发！
+    if len == 2 and cfg.single_push_enabled and (not state.is_normal_4key_locked()) and is_lower_alpha(repr) and is_chinese_menu(context) then
+        local sp = type(policy.single_push_map) == "table" and policy.single_push_map[inp] or nil
+        if type(sp) == "table" and sp.word and utf8_len(sp.word) == 1 then
+            local p3 = inp .. repr
+            local live = cfg.local_ai_enabled and ipc.get_live_predictions() or nil
+            local is_exempt = (type(policy.single_push_exemptions) == "table" and policy.single_push_exemptions[p3] == true)
+                or live_has_prefix(live, p3)
+            if not is_exempt then
+                local seg = context.composition:back()
+                local cands = top_candidates(seg, 3)
+                local commit_w = nil
+                for i = 1, #cands do
+                    if cands[i].text == sp.word then
+                        commit_w = sp.word
+                        break
+                    end
+                end
+                if not commit_w and cands[1] and (not is_pure_ascii(cands[1].text)) and utf8_len(cands[1].text) == 1 then
+                    commit_w = cands[1].text
+                end
+                if commit_w then
+                    local prev = state.last_committed_word or ""
+                    state.in_managed_commit = true
+                    engine:commit_text(commit_w)
+                    context:clear()
+                    state.in_managed_commit = false
+                    state.push_word(commit_w)
+                    state.release_normal_4key_lock()
+                    emit_correction_if_pending(inp, commit_w)
+                    state.last_normal_commit = {
+                        code = inp:lower(),
+                        word = commit_w,
+                        char_len = 1,
+                        context_before = prev,
+                        clock = os.clock(),
+                        is_single_push = true,
+                    }
+                    ipc.append_event({
+                        type = "auto_push",
+                        code = inp:lower(),
+                        committed = commit_w,
+                        selected_index = 0,
+                        single_push = true,
+                        context_before = prev,
+                        context_window = state.context_window(),
+                    })
+                    state.last_input_seen = repr
+                    context:push_input(repr)
+                    return kAccepted
+                end
+            end
+        end
+    end
+
     -- B2. 智能顶功：
-    --   - len == 4 敲第 5 码：若前 4 码是真实两字词且不是已注册 L6/L8 前缀 -> 顶屏；否则放行继续打 6/8 码整体词！
+    --   - len == 4 敲第 5 码：先检测第二层「伪词拆解（2+3）」；否则若前 4 码是真实两字词且不是已注册 L6/L8 前缀 -> 顶屏！
     --   - len == 6 敲第 7 码：若前 6 码是真实三字词且不是 L8 前缀 -> 顶屏；否则放行继续打 8 码四字词！
     --   - len == 8 敲第 9 码：顶屏开启下一词！
     if (len == 4 or len == 6 or len == 8) and cfg.auto_push_5th_key and is_lower_alpha(repr) and is_chinese_menu(context) then
         local seg = context.composition:back()
         local is_l68_prefix = (type(policy.l68_prefixes) == "table" and policy.l68_prefixes[inp] == true)
+        -- 第二层兜底：4 码伪词拆解（如 zoyi+t -> 顶出「做」，保留「yit」继续打「一套」）
+        if len == 4 and (not is_l68_prefix) then
+            local split_head = try_pseudo_split_2_plus_3(inp, repr, seg, policy, cfg)
+            if split_head then
+                local prev = state.last_committed_word or ""
+                local head_code = inp:sub(1, 2):lower()
+                local tail3 = inp:sub(3, 4) .. repr
+                state.in_managed_commit = true
+                engine:commit_text(split_head)
+                context:clear()
+                state.in_managed_commit = false
+                state.push_word(split_head)
+                state.release_normal_4key_lock()
+                emit_correction_if_pending(head_code, split_head)
+                state.last_normal_commit = {
+                    code = head_code,
+                    word = split_head,
+                    char_len = 1,
+                    context_before = prev,
+                    clock = os.clock(),
+                }
+                ipc.append_event({
+                    type = "auto_push",
+                    code = head_code,
+                    committed = split_head,
+                    selected_index = 0,
+                    pseudo_split = true,
+                    split_from = inp:lower(),
+                    context_before = prev,
+                    context_window = state.context_window(),
+                })
+                for i = 1, #tail3 do
+                    context:push_input(tail3:sub(i, i))
+                end
+                state.last_input_seen = tail3
+                return kAccepted
+            end
+        end
         local should_push = (len == 8) or ((not is_l68_prefix) and has_real_full_word(seg, len))
         if should_push then
             local sel_idx = seg.selected_index or 0
@@ -562,6 +766,15 @@ function M.func(key, env)
             local committed = commit_candidate_at(context, engine, sel_idx, true)
             if committed then
                 emit_correction_if_pending(inp, committed)
+                if len == 4 then
+                    state.last_normal_commit = {
+                        code = inp:lower(),
+                        word = committed,
+                        char_len = utf8_len(committed),
+                        context_before = prev,
+                        clock = os.clock(),
+                    }
+                end
                 ipc.append_event({
                     type = "auto_push",
                     code = inp,

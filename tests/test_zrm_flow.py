@@ -722,6 +722,76 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.assertEqual(sp_zero["peak_cpm"], 0.0)
         self.assertEqual(sp_zero["total_chars"], 0)
 
+    def test_two_layer_single_char_push_and_nasal_semantic_typo(self) -> None:
+        self.app.storage.reset_all_learning(keep_ai_config=True)
+        self.app.storage.update_settings({
+            "l4_auto_commit": False,
+            "l2_auto_commit": False,
+            "l68_auto_commit": False,
+            "auto_push_5th_key": True,
+            "single_push_enabled": True,
+            "pseudo_split_enabled": True,
+            "semantic_typo_enabled": True,
+        })
+        # 1. Layer 1: high-purity single chars (le->了 100%, he->和 80% with collision hexn->核心)
+        for _ in range(4):
+            self.app.storage.record_normal_commit("le", "了", 0)
+            self.app.storage.record_normal_commit("he", "和", 0)
+        self.app.storage.record_normal_commit("hexn", "核心", 0)
+        pol = self.app.policy.build_policy()
+        self.assertIn("le", pol["single_push_map"])
+        self.assertIn("he", pol["single_push_map"])
+        self.assertTrue(pol["single_push_exemptions"].get("hex"))
+
+        # Typing le + yige -> 'y' triggers Layer 1 push of '了', leaving 'y' -> finishes '一个'!
+        self.app.sandbox.reset()
+        for ch in "leyige ":
+            snap = self.app.sandbox.process_key("Space" if ch == " " else ch)
+        self.assertEqual(snap["committed_text"], "了一个")
+
+        # Typing he + x -> 'hex' is protected by collision exemption -> does NOT push '和'!
+        self.app.sandbox.reset()
+        for ch in "hex":
+            snap_ex = self.app.sandbox.process_key(ch)
+        self.assertEqual(snap_ex["committed_text"], "")
+        self.assertEqual(snap_ex["composing"], "hex")
+
+        # Retype learning: deleting pushed 'le' and typing 'leyi' learns 'ley' exemption automatically!
+        self.app.policy.ingest_event({
+            "type": "correction_pair",
+            "wrong_code": "le",
+            "wrong_word": "了",
+            "right_code": "leyi",
+            "right_word": "乐意",
+        })
+        self.assertTrue(self.app.policy.build_policy()["single_push_exemptions"].get("ley"))
+
+        # 2. Layer 2: pseudo-word split (zoyi=座椅 -> retype zo=做 learns zoyi->做, then zoyi+g splits to 做+yig -> 做一个!)
+        self.app.storage.record_normal_commit("zoyi", "座椅", 0)
+        self.app.policy.ingest_event({
+            "type": "correction_pair",
+            "wrong_code": "zoyi",
+            "wrong_word": "座椅",
+            "right_code": "zo",
+            "right_word": "做",
+        })
+        self.assertIn("zoyi", self.app.policy.build_policy()["pseudo_split_map"])
+        self.app.sandbox.reset()
+        for ch in "zoyige ":
+            snap_ps = self.app.sandbox.process_key("Space" if ch == " " else ch)
+        self.assertEqual(snap_ps["committed_text"], "做一个")
+
+        # 3. Natural-Code front/back nasal final slip (shang ban = shbj -> mistyped shbh, an/ang j<->h)
+        # Works even when user typed '上班' only twice & without needing live_predictions!
+        self.app.storage.record_normal_commit("shbj", "上班", 0)
+        self.app.storage.record_normal_commit("shbj", "上班", 0)
+        self.app.sandbox.reset()
+        for ch in "shbh":
+            snap_t = self.app.sandbox.process_key(ch)
+        self.assertGreaterEqual(len(snap_t["candidates"]), 2)
+        self.assertEqual(snap_t["candidates"][1]["text"], "上班")
+        self.assertEqual(snap_t["candidates"][1]["comment"], "纠")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

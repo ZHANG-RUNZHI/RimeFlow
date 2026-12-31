@@ -184,10 +184,21 @@ class PolicyCompiler:
                     "auto_commit": bool(t["auto_commit"]),
                 }
 
-        # Personal double-pinyin key confusion pairs (activated once confirmed >= 2 times)
+        # Personal double-pinyin key confusion pairs (activated on 1st confirmed slip since #2 never steals #1)
         key_confusions: dict[str, int] = {}
-        for kc in self.storage.list_key_confusions(min_hits=2):
+        for kc in self.storage.list_key_confusions(min_hits=1):
             key_confusions[f"{kc['pos_role']}:{kc['wrong_key']}>{kc['right_key']}"] = int(kc["hits"])
+
+        # Layer 1 & Layer 2 Single-Char Push (单字顶功 + 碰撞前缀保护 + 伪词拆解)
+        sp_data = self._compute_single_push_data(
+            settings,
+            by_code,
+            l4_whitelist,
+            domain_terms,
+            pin_words,
+            l68_rules,
+            blacklist,
+        )
 
         lua_settings = {
             k: settings[k]
@@ -198,6 +209,8 @@ class PolicyCompiler:
                 "l2_auto_commit",
                 "l68_auto_commit",
                 "auto_push_5th_key",
+                "single_push_enabled",
+                "pseudo_split_enabled",
                 "auto_commit_threshold",
                 "auto_commit_typo",
                 "semantic_typo_enabled",
@@ -225,7 +238,157 @@ class PolicyCompiler:
             "word_stats": word_stats,
             "typo_map": typo_map,
             "key_confusions": key_confusions,
+            "single_push_map": sp_data["single_push_map"],
+            "single_push_exemptions": sp_data["single_push_exemptions"],
+            "pseudo_split_map": sp_data["pseudo_split_map"],
+            "tail_prefixes3": sp_data["tail_prefixes3"],
         }
+
+    def _compute_single_push_data(
+        self,
+        settings: dict[str, Any],
+        by_code: dict[str, list[dict[str, Any]]],
+        l4_whitelist: dict[str, Any],
+        domain_terms: dict[str, Any],
+        pin_words: dict[str, str],
+        l68_rules: dict[str, Any],
+        blacklist: dict[str, bool],
+    ) -> dict[str, Any]:
+        min_commits = max(1, int(settings.get("single_push_min_commits", 3)))
+        min_ratio = float(settings.get("single_push_min_ratio", 0.75))
+
+        manual_rules = {r["code"]: r for r in self.storage.list_single_push_rules()}
+        pseudo_rows = self.storage.list_pseudo_splits()
+        pseudo_split_map: dict[str, dict[str, Any]] = {
+            r["code4"]: {"head_word": r["head_word"], "hits": int(r["hits"])} for r in pseudo_rows
+        }
+
+        # Aggregate 2-key single-char commits vs 4-key 2-char words starting with the same 2 keys
+        single_best: dict[str, tuple[str, int]] = {}
+        word_prefix_commits: dict[str, int] = defaultdict(int)
+        tail_prefixes3: dict[str, bool] = {}
+        auto_exemptions: dict[str, bool] = {}
+
+        for code, entries in by_code.items():
+            if len(code) == 2 and code.isalpha():
+                zh_singles = [
+                    e for e in entries if len(e["word"]) == 1 and not EN_WORD_RE.fullmatch(e["word"]) and e["auto_rejects"] == 0
+                ]
+                if zh_singles:
+                    best = max(zh_singles, key=lambda e: (e["commits"], e["last_seen"]))
+                    single_best[code] = (best["word"], int(best["commits"]))
+            elif len(code) == 4 and code.isalpha():
+                if code in pseudo_split_map:
+                    continue
+                zh_words = [
+                    e for e in entries if len(e["word"]) == 2 and not EN_WORD_RE.fullmatch(e["word"]) and e["auto_rejects"] == 0
+                ]
+                if zh_words:
+                    tot4 = sum(int(e["commits"]) for e in zh_words)
+                    if tot4 > 0:
+                        word_prefix_commits[code[:2]] += tot4
+                        auto_exemptions[code[:3]] = True
+                        tail_prefixes3[code[:3]] = True
+
+        for d in (l4_whitelist, domain_terms, pin_words):
+            for c in d.keys():
+                if len(c) == 4 and c.isalpha() and c not in pseudo_split_map:
+                    auto_exemptions[c[:3]] = True
+                    tail_prefixes3[c[:3]] = True
+        for c in l68_rules.keys():
+            if len(c) >= 6 and c.isalpha():
+                auto_exemptions[c[:3]] = True
+                tail_prefixes3[c[:3]] = True
+
+        explicit_exemptions = self.storage.list_single_push_exemptions()
+        for ex in explicit_exemptions:
+            auto_exemptions[ex["prefix3"]] = True
+
+        single_push_map: dict[str, dict[str, Any]] = {}
+        overview: list[dict[str, Any]] = []
+        all_c2 = set(single_best.keys()) | set(manual_rules.keys())
+        for c2 in sorted(all_c2):
+            if c2 in blacklist:
+                continue
+            man = manual_rules.get(c2)
+            sw, scnt = single_best.get(c2, ("", 0))
+            wcnt = int(word_prefix_commits.get(c2, 0))
+            ratio = round(scnt / (scnt + wcnt), 3) if (scnt + wcnt) > 0 else (1.0 if man and man["mode"] == "allow" else 0.0)
+            prefixes = sorted(p for p in auto_exemptions.keys() if p.startswith(c2))
+
+            if man and man["mode"] == "block":
+                overview.append(
+                    {
+                        "code": c2,
+                        "word": man["word"] or sw,
+                        "commits": scnt,
+                        "word_collisions": wcnt,
+                        "ratio": ratio,
+                        "active": False,
+                        "mode": "block",
+                        "source": man["source"],
+                        "exemptions": prefixes[:8],
+                    }
+                )
+                continue
+
+            if man and man["mode"] == "allow" and man["word"]:
+                single_push_map[c2] = {"word": man["word"], "ratio": ratio, "commits": scnt, "source": "user"}
+                overview.append(
+                    {
+                        "code": c2,
+                        "word": man["word"],
+                        "commits": scnt,
+                        "word_collisions": wcnt,
+                        "ratio": ratio,
+                        "active": True,
+                        "mode": "allow",
+                        "source": man["source"],
+                        "exemptions": prefixes[:8],
+                    }
+                )
+            elif sw and scnt >= min_commits and ratio >= min_ratio:
+                single_push_map[c2] = {"word": sw, "ratio": ratio, "commits": scnt, "source": "auto"}
+                overview.append(
+                    {
+                        "code": c2,
+                        "word": sw,
+                        "commits": scnt,
+                        "word_collisions": wcnt,
+                        "ratio": ratio,
+                        "active": True,
+                        "mode": "auto",
+                        "source": "auto",
+                        "exemptions": prefixes[:8],
+                    }
+                )
+
+        overview.sort(key=lambda x: (not x["active"], -x["commits"], -x["ratio"], x["code"]))
+        return {
+            "single_push_map": single_push_map,
+            "single_push_exemptions": auto_exemptions,
+            "pseudo_split_map": pseudo_split_map,
+            "tail_prefixes3": tail_prefixes3,
+            "overview": overview,
+        }
+
+    def list_single_push_overview(self) -> list[dict[str, Any]]:
+        settings = self.storage.get_settings()
+        by_code: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in self.storage.get_all_word_stats():
+            by_code[row["code"]].append(row)
+        l4_wl, dom, pin, bl = {}, {}, {}, {}
+        for r in self.storage.list_l4_rules():
+            if r["mode"] == "whitelist":
+                l4_wl[r["code"]] = r
+            elif r["mode"] == "domain":
+                dom[r["code"]] = r
+            elif r["mode"] == "pin":
+                pin[r["code"]] = r["word"]
+            elif r["mode"] == "blacklist":
+                bl[r["code"]] = True
+        l68 = {r["code"]: r for r in self.storage.list_l68_rules()}
+        return self._compute_single_push_data(settings, by_code, l4_wl, dom, pin, l68, bl)["overview"]
 
     def export_lua(self) -> dict[str, Any]:
         policy = self.build_policy()
@@ -387,17 +550,32 @@ class PolicyCompiler:
         elif etype == "raw_backspace":
             self.tracker.on_backspace(int(event.get("count", 1)))
 
+        elif etype == "single_push_undo":
+            p3 = str(event.get("prefix3", "")).strip().lower()
+            if len(p3) == 3:
+                self.storage.record_single_push_exemption(p3, "undo_learned")
+                dirty = True
+
         elif etype == "correction_pair":
             wc = str(event.get("wrong_code", "")).strip().lower()
             rc = str(event.get("right_code", "")).strip().lower()
             ww = str(event.get("wrong_word", "")).strip()
             rw = str(event.get("right_word", "")).strip()
             ev_id = str(event.get("event_id", ""))
-            # Only treat backspace as an IME error if the user immediately re-typed the EXACT SAME code
-            # and picked a DIFFERENT word (true homophone mismatch, NOT rephrasing a sentence!)
+            # 1) Same-code homophone mismatch after auto-commit
             if ev_id and wc and wc == rc and ww and rw and ww != rw:
                 self.storage.apply_verdict(ev_id, "rejected", "same_code_reselect", rw)
                 dirty = True
+            # 2) Single-char push collision: user deleted pushed 2-key char & retyped 4-key word starting with it!
+            elif len(wc) == 2 and len(rc) == 4 and rc.startswith(wc) and len(rw) == 2:
+                self.storage.record_single_push_exemption(rc[:3], "retype_learned")
+                dirty = True
+            # 3) Pseudo-word split: user deleted accidental 4-key word (e.g. zoyi=座椅) & retyped 2-key single char (zo=做)!
+            elif len(wc) == 4 and len(rc) == 2 and wc.startswith(rc) and len(rw) == 1:
+                self.storage.record_pseudo_split(wc, rw, "retype_learned")
+                self.storage.penalize_accidental_word_stat(wc, ww)
+                dirty = True
+            # 4) 4-key double-pinyin typo correction (1-key slip or adjacent transposition)
             elif len(wc) == 4 and len(rc) == 4 and wc != rc and rw and sum(a != b for a, b in zip(wc, rc)) <= 2:
                 self.storage.upsert_typo(wc, rc, rw, confidence=0.86, auto_commit=False, source="learned")
                 self.storage.learn_key_confusions_from_pair(wc, rc)

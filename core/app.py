@@ -184,7 +184,7 @@ class FlowApp:
                                 continue
             except OSError:
                 pass
-            self._stop.wait(0.15)
+            self._stop.wait(0.04)
 
     def get_local_ai_status(self, force: bool = False) -> dict[str, Any]:
         now = time.time()
@@ -234,6 +234,9 @@ class FlowApp:
             "l68_rules": self.storage.list_l68_rules(),
             "typos": self.storage.list_typos(),
             "key_confusions": self.storage.list_key_confusions(min_hits=1),
+            "single_push_overview": self.policy.list_single_push_overview(),
+            "single_push_exemptions": self.storage.list_single_push_exemptions(),
+            "pseudo_splits": self.storage.list_pseudo_splits(),
             "staging": self.storage.list_staging(status="", limit=40),
             "pending_staging_count": self.storage.count_pending_staging(),
             "sentences": self.storage.list_sentences(30),
@@ -464,6 +467,39 @@ def make_handler(app: FlowApp):
                 self._json({"ok": True})
                 return
 
+            if path == "/api/single-push":
+                code = str(body.get("code", "")).strip().lower()
+                word = str(body.get("word", "")).strip()
+                mode = str(body.get("mode", "allow")).strip().lower()
+                if not code and len(word) == 1:
+                    cs = word_to_zrm_codes(word, 1)
+                    code = cs[0] if cs else ""
+                if not app.storage.upsert_single_push_rule(code, word, mode, "user"):
+                    self._json({"error": "invalid_single_push"}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
+
+            if path == "/api/single-push-exemptions":
+                p3 = str(body.get("prefix3", "")).strip().lower()
+                if not app.storage.record_single_push_exemption(p3, "user"):
+                    self._json({"error": "invalid_prefix3"}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
+
+            if path == "/api/pseudo-splits":
+                c4 = str(body.get("code4", "")).strip().lower()
+                hw = str(body.get("head_word", "")).strip()
+                if not app.storage.record_pseudo_split(c4, hw, "user"):
+                    self._json({"error": "invalid_pseudo_split"}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
+
             if path == "/api/graph/edges":
                 src, dst, et = str(body.get("src", "")).strip(), str(body.get("dst", "")).strip(), str(body.get("edge_type", "topic"))
                 wgt = float(body.get("weight", 1.2))
@@ -592,6 +628,21 @@ def make_handler(app: FlowApp):
                     app.policy.export_lua()
                     self._json({"ok": True})
                     return
+            if path.startswith("/api/single-push/"):
+                app.storage.delete_single_push_rule(urllib.parse.unquote(path[len("/api/single-push/") :]))
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
+            if path.startswith("/api/single-push-exemptions/"):
+                app.storage.delete_single_push_exemption(urllib.parse.unquote(path[len("/api/single-push-exemptions/") :]))
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
+            if path.startswith("/api/pseudo-splits/"):
+                app.storage.delete_pseudo_split(urllib.parse.unquote(path[len("/api/pseudo-splits/") :]))
+                app.policy.export_lua()
+                self._json({"ok": True})
+                return
             self._json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
 
     return Handler
