@@ -1,5 +1,5 @@
 """
-In-Memory Personal Knowledge Graph (backed by SQLite) with Spreading Activation (< 0.3ms).
+In-memory personal knowledge graph backed by SQLite.
 
 Edge types:
 - seq:   consecutive word transition inside a sentence ("不想" -> "出门")
@@ -7,7 +7,7 @@ Edge types:
 - scene: active app scene affinity ("scene:code" -> "架构", "scene:chat" -> "吃饭")
 
 Spreading Activation lets EVERY keyword in the current sentence diffuse activation simultaneously,
-so long-distance cues ("今天外面下雨了，我实在不想___" -> "出门") win in < 0.3ms with zero JVM/Neo4j overhead.
+so long-distance cues ("今天外面下雨了，我实在不想___" -> "出门") can affect ranking.
 """
 
 from __future__ import annotations
@@ -63,7 +63,8 @@ def is_seq_token(word: str) -> bool:
         return True
     if w in BROKEN_FRAGMENTS:
         return False
-    if ZH_2CHAR_RE.fullmatch(w):
+    # Only a supplied token can become a 6/8-key word. Never concatenate neighbours here.
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,4}", w):
         return True
     if len(w) == 1 and w in SEQ_SINGLE_OK:
         return True
@@ -88,6 +89,24 @@ def is_graph_concept(word: str) -> bool:
     if w[0] in PARTICLE_EDGE_CHARS or w[-1] in PARTICLE_EDGE_CHARS:
         return False
     return True
+
+
+def tokens_with_boundaries(words: list[str], text: str) -> list[str]:
+    """Insert a boundary for punctuation or missing material. Never invent adjacency."""
+    if not text:
+        return words
+    pos = 0
+    out: list[str] = []
+    for word in words:
+        at = text.find(word, pos)
+        if not word or at < 0:
+            # Old records may have stale segmentations after edits.
+            return []
+        if at > pos:
+            out.append("")
+        out.append(word)
+        pos = at + len(word)
+    return out
 
 
 class PersonalGraph:
@@ -137,7 +156,7 @@ class PersonalGraph:
 
     def compute_corpus_idf(self, extra_doc: list[str] | None = None, max_docs: int = 400) -> tuple[int, dict[str, int], dict[str, float]]:
         """
-        Compute smooth IDF over the user's own cleaned sentence corpus (pure Python, < 0.5ms):
+        Compute smooth IDF over the user's own cleaned sentence corpus:
           idf(w) = ln((N + 1) / (df(w) + 1)) + 1.0
         Returns (N, df_map, idf_map).
         """
@@ -219,27 +238,20 @@ class PersonalGraph:
         ubiquitous = [w for w, cnt in df.items() if (cnt / float(n_docs)) > max_df_ratio]
         if not ubiquitous:
             return []
-        removed: list[str] = []
+        removed: set[str] = set()
+        stale: list[tuple[str, str]] = []
+        hubs = set(ubiquitous)
         with self._lock:
-            for w in ubiquitous:
-                had_any = False
-                if w in self._adj:
-                    for (dst, etype) in list(self._adj[w].keys()):
-                        if etype == "topic":
-                            self.storage.delete_graph_edge(w, dst, etype)
-                            self._adj[w].pop((dst, etype), None)
-                            had_any = True
-                for src, nbrs in list(self._adj.items()):
-                    for (dst, etype) in list(nbrs.keys()):
-                        if dst == w and etype == "topic":
-                            self.storage.delete_graph_edge(src, dst, etype)
-                            nbrs.pop((dst, etype), None)
-                            had_any = True
-                if had_any:
-                    removed.append(w)
-        return removed
+            for src, neighbors in self._adj.items():
+                for dst, kind in neighbors:
+                    if kind == "topic" and (src in hubs or dst in hubs):
+                        stale.append((src, dst))
+        for src, dst in stale:
+            self.delete_edge(src, dst, "topic")
+            removed.update(hubs.intersection((src, dst)))
+        return sorted(removed)
 
-    def learn_sentence(self, words: list[str], scene: str = "general") -> None:
+    def learn_sentence(self, words: list[str], scene: str = "general", *, text: str = "") -> None:
         """
         Dual-Graph ingestion:
         1. Real Sequential Transition Graph (`seq`): preserves ALL real consecutive transitions (NO TF-IDF drop!)
@@ -248,9 +260,12 @@ class PersonalGraph:
            so long-distance topic spreading activation & visual concept graph stay clean and sharp!
         """
         # Graph A: Real sequential transitions (unfiltered by TF-IDF)
-        seq_tokens = [w.strip() for w in words if is_seq_token(w)]
         prev = ""
-        for w in seq_tokens:
+        for word in tokens_with_boundaries(words, text):
+            w = word.strip()
+            if not is_seq_token(w):
+                prev = ""
+                continue
             self.record_word(w, prev_word=prev, scene=scene)
             prev = w
 
@@ -271,11 +286,10 @@ class PersonalGraph:
         src, dst = src.strip(), dst.strip()
         if not src or not dst or src == dst:
             return
-        if not src.startswith("scene:"):
-            self.storage.upsert_graph_node(src, "word", "", 1)
-        else:
-            self.storage.upsert_graph_node(src, "scene", "", 1)
-        self.storage.upsert_graph_node(dst, "word", "", 1)
+        with self._lock:
+            missing = [word for word in (src, dst) if word not in self._nodes]
+        for word in missing:
+            self.storage.upsert_graph_node(word, "scene" if word.startswith("scene:") else "word", "", 1)
         self.storage.upsert_graph_edge(src, dst, edge_type, delta)
         with self._lock:
             old = self._adj[src].get((dst, edge_type), 0.0)
@@ -286,13 +300,14 @@ class PersonalGraph:
                 self._nodes[dst] = {"node_id": dst, "node_type": "word", "code": "", "freq": 1}
 
     def penalize_edge(self, src: str, dst: str, edge_type: str = "seq", penalty: float = 0.8) -> None:
-        if not src or not dst:
+        if not src or not dst or penalty <= 0:
             return
         with self._lock:
-            if (dst, edge_type) in self._adj.get(src, {}):
-                new_w = max(0.05, self._adj[src][(dst, edge_type)] - penalty)
-                self._adj[src][(dst, edge_type)] = new_w
-                self.storage.upsert_graph_edge(src, dst, edge_type, -penalty)
+            if (dst, edge_type) not in self._adj.get(src, {}):
+                return
+            new_w = max(0.05, self._adj[src][(dst, edge_type)] - penalty)
+            self._adj[src][(dst, edge_type)] = new_w
+        self.storage.upsert_graph_edge(src, dst, edge_type, -penalty)
 
     def delete_edge(self, src: str, dst: str, edge_type: str) -> None:
         self.storage.delete_graph_edge(src, dst, edge_type)
@@ -307,7 +322,7 @@ class PersonalGraph:
         prev_words: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Sub-millisecond Spreading Activation over the current sentence + decayed same-window previous sentence
+        Spreading activation over the current sentence and decayed same-window previous sentence
         (topic edges only, no cross-sentence seq bleed) + active scene.
         Returns ranked candidate words with normalized confidence and activation sources.
         """

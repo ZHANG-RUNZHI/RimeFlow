@@ -1,15 +1,4 @@
-"""
-zrm-flow Daemon & Console Server (port 18928).
-Clean orchestration of:
-- FlowStorage (SQLite)
-- PersonalGraph (in-memory spreading activation < 0.3ms)
-- SentenceTracker (punctuation / Enter / window-switch / mouse-click-send / idle)
-- PolicyCompiler (hot Lua export)
-- LocalAIPredictor (Graph + Ollama qwen2.5:1.5b)
-- CloudHabitAnalyzer (OpenAI-compatible)
-- Win32 SendInput undo bridge
-"""
-
+"""RimeFlow developer console and prediction service."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +7,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -32,13 +22,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.cloud_ai import CloudHabitAnalyzer, test_cloud_connection
-from core.context_tracker import SentenceTracker
+from core.context_tracker import CLAUSE_PUNCT_CHARS, SentenceTracker
 from core.graph import PersonalGraph
+from core.rhythm import Rhythm
+from core.conditional import ConditionalWorker
 from core.local_ai import LocalAIPredictor, benchmark_local_ai, check_local_ai_status
-from core.policy import PolicyCompiler
+from core.policy import PolicyCompiler, warm_file
 from core.sandbox import FlowSandbox
 from core.storage import FlowStorage, default_data_dir
-from core.win32_bridge import execute_urgent_cmd
 from core.zrm_codec import pinyin_phrase_to_zrm, word_to_zrm_codes
 
 WEB_DIR = ROOT_DIR / "web"
@@ -51,13 +42,16 @@ class FlowApp:
         data_dir: Path | None = None,
         enable_win32_exec: bool = True,
         enable_os_watch: bool = True,
+        preview: bool = False,
+        gguf: str = "",
     ) -> None:
-        self.data_dir = data_dir or default_data_dir()
+        self.data_dir = data_dir or (ROOT_DIR / ".preview" if preview else default_data_dir())
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.enable_win32_exec = enable_win32_exec
+        self.preview = preview
 
         self.storage = FlowStorage(self.data_dir / "zrm_flow.db")
         self.graph = PersonalGraph(self.storage)
+        self.rhythm = Rhythm()
         self._sentences_since_cloud = 0
         self._analyze_lock = threading.Lock()
 
@@ -66,13 +60,29 @@ class FlowApp:
             self.graph,
             on_staged=self._on_staged,
             on_sentence_ended=self._on_sentence_ended,
-            enable_os_watch=enable_os_watch,
+            enable_os_watch=enable_os_watch and not preview,
         )
         self.policy = PolicyCompiler(self.storage, self.graph, self.tracker, self.data_dir)
         self.local_ai = LocalAIPredictor(self.storage, self.graph, self.data_dir)
+        self.conditional = ConditionalWorker(
+            self.data_dir, gguf, cpu_only=bool(self.storage.get_settings()["local_ai_cpu_only"])
+        ) if gguf else None
+        self.policy.conditional_enabled = self.conditional is not None and not preview
         self.cloud_ai = CloudHabitAnalyzer(self.storage, self.graph, self.policy)
-        self.sandbox = FlowSandbox(self.storage, self.policy, self.local_ai, self.tracker)
+        self._sim_dir = tempfile.TemporaryDirectory(prefix="sim-", dir=self.data_dir)
+        sim_dir = Path(self._sim_dir.name)
+        self.sim_storage = FlowStorage(sim_dir / "sim.db")
+        sim_graph = PersonalGraph(self.sim_storage)
+        self.sim_tracker = SentenceTracker(self.sim_storage, sim_graph, enable_os_watch=False)
+        sim_policy = PolicyCompiler(self.sim_storage, sim_graph, self.sim_tracker, sim_dir)
+        self.sim_predictor = LocalAIPredictor(self.sim_storage, sim_graph, sim_dir)
+        self.sandbox = FlowSandbox(self.sim_storage, sim_policy, self.sim_predictor, self.sim_tracker)
+        self._sync_sim_settings()
+        self._scope_dirty = threading.Event()
+        self.tracker.on_invalidated = self._invalidate
+        self._invalidate()
 
+        self._policy_dirty = threading.Event()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._events_offset = 0
@@ -84,12 +94,57 @@ class FlowApp:
         if ev_file.exists():
             self._events_offset = ev_file.stat().st_size
 
+    def _sync_sim_settings(self) -> None:
+        # Simulations have no network access, personal samples or API credentials.
+        settings = {k: v for k, v in self.storage.get_settings().items()
+                    if not k.startswith(("cloud_", "local_ai_"))}
+        self.sim_storage.update_settings(dict(settings, local_ai_enabled=False, cloud_ai_enabled=False))
+        if self.preview and self.conditional:
+            self.conditional.context("", "", reset=True)
+            enabled = (settings.get("enabled") and self.storage.get_settings()["local_ai_enabled"]
+                       and (settings.get("local_predict_l2") or settings.get("local_predict_l4")))
+            self.sandbox.ranker = self.conditional if enabled else None
+            self.sandbox.request = ""
+
+    def _invalidate(self) -> None:
+        with self.tracker.event_lock():
+            snap = self.tracker.snapshot()
+            scope = snap["scope"]
+            if not snap["learnable"] or scope != self.rhythm.scope:
+                self.rhythm.reset()
+            if self.conditional and not self.preview:
+                settings = self.storage.get_settings()
+                pairs = (snap["learnable"] and settings["enabled"] and settings["local_ai_enabled"]
+                         and settings["local_predict_l4"])
+                self.conditional.context(scope,"",reset=True,allow_pairs=pairs)
+            # A concurrent Windows reader can briefly block os.replace.
+            # Cancel stale results first and retry the current scope, never
+            # the previously queued one, even if no more focus changes occur.
+            tmp, dst = self.data_dir / "scope.tmp", self.data_dir / "scope.txt"
+            self._scope_dirty.set()
+            try:
+                tmp.write_text("" if snap["sensitive"] else scope, encoding="ascii")
+                os.replace(tmp, dst)
+                warm_file(dst)
+            except OSError:
+                try:
+                    dst.write_text("",encoding="ascii")
+                except OSError:
+                    pass
+                return
+            self.local_ai.clear_predictions(scope=scope)
+            self._scope_dirty.clear()
+            if snap["learnable"] and snap["prompt_context"]:
+                self._on_sentence_ended(snap)
+
     def start(self) -> None:
         self.local_ai.start()
+        if self.conditional:
+            self.conditional.start()
         self.tracker.start()
         self._threads = [
             threading.Thread(target=self._heartbeat_loop, name="flow-hb", daemon=True),
-            threading.Thread(target=self._urgent_loop, name="flow-urgent", daemon=True),
+            threading.Thread(target=self._policy_loop, name="flow-policy", daemon=True),
             threading.Thread(target=self._tail_loop, name="flow-tail", daemon=True),
         ]
         for t in self._threads:
@@ -98,16 +153,29 @@ class FlowApp:
     def stop(self) -> None:
         self._stop.set()
         self.tracker.stop()
-        self.local_ai.stop()
         for t in self._threads:
-            t.join(timeout=1.0)
+            t.join(timeout=2.0)
+        if self.conditional:
+            self.conditional.stop()
+        self.local_ai.stop()
+        (self.data_dir / "scope.txt").write_text("", encoding="ascii")
+        self.sim_predictor.stop()
+        self.sim_storage.close()
+        self._sim_dir.cleanup()
         self.storage.close()
 
     def _on_sentence_ended(self, snap: dict[str, Any]) -> None:
         ctx = snap.get("prompt_context") or ""
         pwords = snap.get("prev_words") or []
         if ctx or pwords:
-            self.local_ai.trigger(ctx, snap.get("words") or [], scene=snap.get("scene", "general"), prev_words=pwords)
+            if self.conditional and not self.preview:
+                settings = self.storage.get_settings()
+                chars, words = settings["local_predict_l2"], settings["local_predict_l4"]
+                on = settings["enabled"] and settings["local_ai_enabled"] and (chars or words)
+                self.conditional.context(snap["scope"], ctx if on and snap["learnable"] else "",
+                                         allow_chars=chars, allow_words=words)
+            self.local_ai.trigger(ctx, snap.get("words") or [], scene=snap.get("scene", "general"),
+                                  prev_words=pwords, scope=snap["scope"], use_model=self.conditional is None)
 
     def _on_staged(self) -> None:
         interval = int(self.storage.get_settings().get("cloud_auto_interval_sentences", 15))
@@ -120,7 +188,9 @@ class FlowApp:
         if not self._analyze_lock.acquire(blocking=False):
             return
         try:
-            self.cloud_ai.run_analysis(apply_changes=True)
+            # A queued job must respect a switch to manual mode.
+            if int(self.storage.get_settings()["cloud_auto_interval_sentences"]) > 0:
+                self.cloud_ai.run_analysis(apply_changes=True)
         except Exception:
             pass
         finally:
@@ -136,62 +206,79 @@ class FlowApp:
                 pass
             self._stop.wait(2.5)
 
-    def _urgent_loop(self) -> None:
-        cmd_file = self.data_dir / "urgent_cmd.json"
-        while not self._stop.is_set():
-            if cmd_file.exists():
+    def _policy_loop(self) -> None:
+        # Debounce bulk Lua serialization on its own thread. A new event during
+        # export leaves the flag set for the next pass.
+        while not self._stop.wait(0.35):
+            if self._policy_dirty.is_set():
+                self._policy_dirty.clear()
                 try:
-                    raw = cmd_file.read_text(encoding="utf-8")
-                    cmd_file.unlink(missing_ok=True)
-                    cmd = json.loads(raw)
-                    if isinstance(cmd, dict) and self.enable_win32_exec:
-                        execute_urgent_cmd(cmd)
-                except (OSError, json.JSONDecodeError):
-                    pass
-            self._stop.wait(0.01)
+                    self.policy.export_lua()
+                except OSError:
+                    self._policy_dirty.set()
+
+    def _read_events(self) -> None:
+        ev_file = self.data_dir / "events.jsonl"
+        if not ev_file.exists():
+            return
+        size = ev_file.stat().st_size
+        if size < self._events_offset:
+            self._events_offset = 0
+        if size == self._events_offset:
+            return
+        with ev_file.open("rb") as f:
+            f.seek(self._events_offset)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break  # append still in progress, including a possible split UTF-8 character
+                self._events_offset += len(line)
+                try:
+                    ev = json.loads(line)
+                    if not isinstance(ev, dict):
+                        continue
+                    with self.tracker.event_lock():
+                        before = self.tracker.snapshot()
+                        if ev.get("scope") != before["scope"]:
+                            continue
+                        if ev.get("type") != "flow_signal" and self.policy.ingest_event(ev, defer_export=True):
+                            self._policy_dirty.set()
+                        st = self.tracker.snapshot()
+                        if (ev.get("type") in {"auto_push", "manual_select", "manual_commit", "semantic_typo_pick",
+                                               "raw_backspace", "editorial_backspace", "implicit_backspace"}
+                                or (ev.get("type") == "sentence_boundary" and ev.get("char") in CLAUSE_PUNCT_CHARS)):
+                            if st["learnable"] and st["words"]:
+                                self._on_sentence_ended(st)
+                        if not self.preview:
+                            self.storage.add_rhythm(self.rhythm.observe(ev, before, st))
+                except (ValueError, TypeError, UnicodeError):
+                    continue
 
     def _tail_loop(self) -> None:
-        ev_file = self.data_dir / "events.jsonl"
         while not self._stop.is_set():
             try:
-                if ev_file.exists():
-                    size = ev_file.stat().st_size
-                    if size < self._events_offset:
-                        self._events_offset = 0
-                    if size > self._events_offset:
-                        with ev_file.open("r", encoding="utf-8", errors="replace") as f:
-                            f.seek(self._events_offset)
-                            lines = f.readlines()
-                            self._events_offset = f.tell()
-                        for line in lines:
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                ev = json.loads(line)
-                                if isinstance(ev, dict):
-                                    self.policy.ingest_event(ev)
-                                    if ev.get("type") in ("auto_commit", "auto_push", "manual_select", "manual_commit", "semantic_typo_pick"):
-                                        st = self.tracker.snapshot()
-                                        if st["words"] or st.get("prev_words"):
-                                            self.local_ai.trigger(
-                                                st.get("prompt_context") or st["text"],
-                                                st["words"],
-                                                scene=st["scene"],
-                                                prev_words=st.get("prev_words") or [],
-                                            )
-                            except json.JSONDecodeError:
-                                continue
+                if self._scope_dirty.is_set():
+                    self._invalidate()
+                if not self.preview:
+                    self._read_events()
+                if self.conditional and not self.preview:
+                    self.conditional.poll()
             except OSError:
                 pass
-            self._stop.wait(0.04)
+            self._stop.wait(0.012 if self.conditional else 0.025)
 
     def get_local_ai_status(self, force: bool = False) -> dict[str, Any]:
+        if self.conditional:
+            worker = self.conditional
+            return dict(reachable=worker.ready.is_set(), has_model=worker.ready.is_set(),
+                        model=Path(worker.model).name, loaded=worker.ready.is_set(), vram_mb=0,
+                        mode="gguf", device=worker.device, fallback=worker.fallback, threads=worker.threads,
+                        restart_needed=worker.cpu_only != bool(self.storage.get_settings()["local_ai_cpu_only"]),
+                        error=worker.last_error, installed_models=[])
         now = time.time()
         if not force and (now - self._local_status_cache[0]) < 8.0:
             return self._local_status_cache[1]
         st = self.storage.get_settings()
-        info = check_local_ai_status(str(st.get("local_ai_url", "")), str(st.get("local_ai_model", "qwen2.5:1.5b")))
+        info = check_local_ai_status(str(st.get("local_ai_url", "")), str(st.get("local_ai_model", "qwen2.5:0.5b")))
         self._local_status_cache = (now, info)
         return info
 
@@ -212,8 +299,10 @@ class FlowApp:
         st = self.storage.get_settings()
         return {
             "project_root": str(ROOT_DIR),
+            "preview": self.preview,
             "weasel_installed": weasel_installed,
             "rime_deployed": rime_deployed,
+            "incremental_policy": True,
             "autostart_enabled": bool(startup_lnk and startup_lnk.exists()),
             "cloud_configured": bool(st.get("cloud_ai_enabled") and st.get("cloud_ai_api_key")),
             "cloud_model": st.get("cloud_ai_model", ""),
@@ -222,10 +311,12 @@ class FlowApp:
     def get_state(self, verdict: str = "", level: str = "", graph_q: str = "", graph_view: str = "topic") -> dict[str, Any]:
         with self._sim_lock:
             sb = self.sandbox.snapshot()
+        metrics = self.storage.get_metrics()
         return {
             "system": self.get_system_status(),
             "local_ai": self.get_local_ai_status(),
-            "metrics": self.storage.get_metrics(),
+            "metrics": metrics,
+            "rhythm": Rhythm.summary(metrics),
             "typing_speed": self.storage.get_typing_speed_stats(),
             "settings": self.storage.get_settings(),
             "auto_commits": self.storage.list_auto_commits(80, verdict=verdict, level=level),
@@ -324,7 +415,7 @@ def make_handler(app: FlowApp):
                 return
 
             if path == "/api/health":
-                self._json({"ok": True, "app": "zrm-flow", "ts": time.time()})
+                self._json({"ok": True, "app": "zrm-flow", "version": "2.1-dev", "preview": app.preview, "ts": time.time()})
                 return
 
             if path == "/api/state":
@@ -429,13 +520,13 @@ def make_handler(app: FlowApp):
                 days = int(body.get("days") or app.storage.get_settings().get("prune_inactive_days", 90))
                 res = app.storage.execute_prune(days)
                 app.graph.reload()
-                app.policy.export_lua()
+                app.policy.export_lua(rebuild=True)
                 self._json({"ok": True, "pruned": res, "state": app.get_state()})
                 return
 
             if path == "/api/rime/export-slim":
                 appdata = os.environ.get("APPDATA", "")
-                rime_dir = Path(appdata) / "Rime" if appdata and (Path(appdata) / "Rime").exists() else app.data_dir
+                rime_dir = Path(appdata) / "Rime" if not app.preview and appdata and (Path(appdata) / "Rime").exists() else app.data_dir
                 res = app.policy.export_slim_rime_dict(rime_dir)
                 self._json(res)
                 return
@@ -445,15 +536,18 @@ def make_handler(app: FlowApp):
                 app.storage.reset_all_learning(keep_ai_config=keep_ai)
                 app.graph.reload()
                 app.tracker.reset_all()
-                app.local_ai.clear_predictions()
-                app.sandbox.reset()
+                app.rhythm.reset()
+                with app._sim_lock:
+                    app.sim_storage.reset_all_learning(keep_ai_config=False)
+                    app._sync_sim_settings()
+                    app.sandbox.reset()
                 ev_path = app.data_dir / "events.jsonl"
                 try:
                     ev_path.write_text("", encoding="utf-8")
                     app._events_offset = 0
                 except OSError:
                     pass
-                app.policy.export_lua()
+                app.policy.export_lua(rebuild=True)
                 self._json({"ok": True, "state": app.get_state()})
                 return
 
@@ -515,9 +609,31 @@ def make_handler(app: FlowApp):
                 self._json({"ok": True, "graph": app.graph.snapshot_for_ui()})
                 return
 
+            if path == "/api/policy/rebuild":
+                try:
+                    policy = app.policy.export_lua(rebuild=True)
+                except OSError:
+                    app._policy_dirty.set()
+                    self._json({"error": "策略文件暂时无法写入，请稍后重试"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                self._json({"ok": True, "version": policy["version"]})
+                return
+
             if path == "/api/settings":
+                if "cloud_auto_interval_sentences" in body:
+                    interval = body["cloud_auto_interval_sentences"]
+                    if type(interval) is not int or not 0 <= interval <= 200:
+                        self._json({"error": "整理间隔应为 0 到 200 之间的整数"}, HTTPStatus.BAD_REQUEST)
+                        return
                 updated = app.storage.update_settings(body)
+                if set(body) == {"cloud_auto_interval_sentences"}:
+                    # Scheduling changes must not interrupt an in-flight prediction.
+                    self._json({"ok": True, "interval": updated["cloud_auto_interval_sentences"]})
+                    return
+                with app._sim_lock:
+                    app._sync_sim_settings()
                 app.local_ai.reset_backoff()
+                app._invalidate()
                 app._local_status_cache = (0.0, {})
                 app.policy.export_lua()
                 self._json({"ok": True, "settings": updated})
@@ -532,6 +648,7 @@ def make_handler(app: FlowApp):
                         str(body.get("model") or st.get("local_ai_model", "qwen2.5:0.5b")),
                         str(st.get("local_ai_keep_alive", "5m")),
                         cpu_only=cpu_only,
+                        num_ctx=int(body.get("num_ctx") or st.get("local_ai_num_ctx", 512)),
                     )
                 )
                 return
@@ -577,16 +694,8 @@ def make_handler(app: FlowApp):
                 return
 
             if path == "/api/sandbox/scene":
-                app.tracker.set_scene(str(body.get("scene", "general")))
-                st = app.tracker.snapshot()
-                if st["words"] or st.get("prev_words"):
-                    app.local_ai.trigger(
-                        st.get("prompt_context") or st["text"],
-                        st["words"],
-                        scene=st["scene"],
-                        prev_words=st.get("prev_words") or [],
-                    )
                 with app._sim_lock:
+                    app.sim_tracker.set_scene(str(body.get("scene", "general")))
                     snap = app.sandbox.snapshot()
                 self._json({"ok": True, "sandbox": snap})
                 return
@@ -617,7 +726,9 @@ def make_handler(app: FlowApp):
                 self._json({"ok": True})
                 return
             if path.startswith("/api/typos/"):
-                app.storage.delete_typo(urllib.parse.unquote(path[len("/api/typos/") :]))
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
+                app.storage.delete_typo(urllib.parse.unquote(path[len("/api/typos/") :]),
+                                        qs.get("correct_code", [None])[0], qs.get("word", [None])[0])
                 app.policy.export_lua()
                 self._json({"ok": True})
                 return
@@ -733,13 +844,17 @@ class InstanceLock:
 def main() -> None:
     parser = argparse.ArgumentParser(description="RimeFlow Daemon")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18928)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--preview", action="store_true", help="Isolated console, no desktop watcher")
     parser.add_argument("--data-dir", default="")
+    parser.add_argument("--gguf", default="", help="Optional local GGUF or installed qwen2.5:0.5b, automatic GPU selection")
     parser.add_argument("--open-browser", action="store_true")
     args = parser.parse_args()
 
+    if args.port is None:
+        args.port = 18930 if args.preview else 18928
     url = f"http://{args.host}:{args.port}"
-    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+    data_dir = Path(args.data_dir) if args.data_dir else (ROOT_DIR / ".preview" if args.preview else default_data_dir())
     lock = InstanceLock(data_dir)
     if not lock.acquire():
         print(f"[RimeFlow] Daemon already running for {data_dir}; skipping duplicate start.")
@@ -750,7 +865,7 @@ def main() -> None:
     app: FlowApp | None = None
     server: ExclusiveHTTPServer | None = None
     try:
-        app = FlowApp(data_dir=data_dir, enable_win32_exec=True, enable_os_watch=True)
+        app = FlowApp(data_dir=data_dir, enable_win32_exec=False, enable_os_watch=not args.preview, preview=args.preview, gguf=args.gguf)
         server = ExclusiveHTTPServer((args.host, args.port), make_handler(app))
         app.start()
         print(f"[RimeFlow] Running at {url}")

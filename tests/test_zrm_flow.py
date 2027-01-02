@@ -1,12 +1,4 @@
-"""
-Comprehensive test suite for zrm-flow v3:
-1. Strict 2-key = 1-char (L2), 4-key = 2-char (L4) rhythm enforcement
-2. Fixed v-undo on L2 single char ("我" + "de" -> "的" -> v -> restores "de" locked -> "dk" -> "得到")
-3. PersonalGraph Spreading Activation (< 1ms) over full sentence ("今天外面下雨了，不想" -> "出门")
-4. SentenceTracker boundaries: comma keeps clause, period/Enter/mouse-click-send archives & builds topic edges
-5. Dual-AI: Graph + Local Ollama mock, Cloud OpenAI mock enriching graph edges & L2/L4/domain rules
-6. HTTP API + MiSans-Regular.ttf font serving + Win32 struct layout
-"""
+"""Input, graph, storage and local dashboard regression tests for RimeFlow 2."""
 
 from __future__ import annotations
 
@@ -20,6 +12,7 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -46,6 +39,7 @@ class TestZrmFlowV3(unittest.TestCase):
         self.tracker = SentenceTracker(self.storage, self.graph, enable_os_watch=False)
         self.policy = PolicyCompiler(self.storage, self.graph, self.tracker, self.dir)
         self.local_ai = LocalAIPredictor(self.storage, self.graph, self.dir)
+        self.local_ai._query_ollama = Mock(return_value=[])
         self.sb = FlowSandbox(self.storage, self.policy, self.local_ai, self.tracker)
 
     def tearDown(self) -> None:
@@ -58,7 +52,7 @@ class TestZrmFlowV3(unittest.TestCase):
             snap = self.sb.process_key("Space" if ch == " " else ch)
         return snap
 
-    def test_strict_l2_single_char_only_and_v_undo_to_dedao(self) -> None:
+    def test_l2_single_character_hint_keeps_dedao_available(self) -> None:
         # Fresh install must start with zero presets (clean blank slate!)
         self.assertEqual(self.storage.list_l2_rules(), [])
         self.assertEqual(self.storage.list_l4_rules(), [])
@@ -71,26 +65,20 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertTrue(self.storage.upsert_l2_rule("今天", "le", "了"))
         self.assertTrue(self.storage.upsert_l2_rule("我", "de", "的"))
 
-        # "我" + "de" -> L2 single char "的" auto-commits!
+        # A learned single-character rule can suggest 的, but de may begin 得到.
         snap = self._type("wo de")
-        self.assertEqual(snap["committed_text"], "我的")
-        self.assertEqual(snap["undo_banner"]["level"], "L2")
-
-        # User actually wanted "我得到" -> presses v -> restores "de" with normal_4key_lock -> finishes "dk"
-        snap = self.sb.process_key("v")
         self.assertEqual(snap["committed_text"], "我")
         self.assertEqual(snap["composing"], "de")
-        self.assertTrue(snap["normal_4key_lock"])
-
-        snap = self._type("dk ")
-        self.assertEqual(snap["committed_text"], "我得到")
-        self.assertFalse(snap["normal_4key_lock"])
-
-        # Rule "我|de" was automatically downgraded
+        self.assertEqual(snap["candidates"][0]["text"], "的")
+        snap = self._type("dk")
+        self.assertEqual(snap["committed_text"], "我")
+        self.assertEqual(snap["composing"], "dedk")
+        self.assertEqual(self._type(" ")["committed_text"], "我得到")
         l2_map = {r["rule_key"]: r for r in self.storage.list_l2_rules()}
-        self.assertEqual(l2_map["我|de"]["status"], "downgraded")
+        self.assertEqual(l2_map["我|de"]["status"], "active")
+        self.assertEqual(self.storage.list_auto_commits(), [])
 
-    def test_knowledge_graph_spreading_activation_under_1ms(self) -> None:
+    def test_knowledge_graph_spreading_activation(self) -> None:
         # Populate clean graph edges from learned sentences, then verify spreading activation
         self.graph.add_edge("下雨", "出门", "topic", 1.8)
         self.graph.add_edge("下雨", "带伞", "topic", 1.5)
@@ -131,15 +119,15 @@ class TestZrmFlowV3(unittest.TestCase):
         self.graph.add_edge("不想", "出门", "seq", 1.6)
         self.storage.upsert_l4_rule("jntm", "whitelist", "今天", 0.96, "user", "")
         self.sb.reset()
-        snap = self._type("jntmwlmmxwyule,buxdcumf")
+        snap = self._type("jntmwlmmxwyule,buxdcumf ")
         self.assertEqual(snap["committed_text"], "今天外面下雨了，不想出门")
         snap = self.sb.mouse_send()
         self.assertEqual(snap["sentence"]["text"], "")
         self.assertEqual(self.storage.count_pending_staging(), 2)
         self.assertEqual(self.storage.list_sentences(5), [])
 
-    def test_staging_stitch_denoise_and_dedup_pipeline(self) -> None:
-        # Enqueue: 2 interrupted halves + 1 spam noise + 1 duplicate
+    def test_staging_preserves_message_boundaries_and_discards_noise(self) -> None:
+        # A draft interrupted by a window switch cannot be joined to a later message.
         self.storage.enqueue_staging("今天我打算去", ["今天", "我", "打算", "去"], "chat", "window_switch", 101)
         self.storage.enqueue_staging("吃火锅", ["吃", "火锅"], "chat", "enter", 101)
         self.storage.enqueue_staging("啊啊啊", ["啊", "啊", "啊"], "chat", "enter", 101)
@@ -150,10 +138,8 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(rep["provider"], "local_cleaner")
         # Pending queue is now completely drained
         self.assertEqual(self.storage.count_pending_staging(), 0)
-        # Only 1 clean stitched & deduplicated sentence entered Gold!
         formal = self.storage.list_sentences(10)
-        self.assertEqual(len(formal), 1)
-        self.assertEqual(formal[0]["text"], "今天我打算去吃火锅")
+        self.assertCountEqual([s["text"] for s in formal], ["吃火锅", "今天我打算去吃火锅"])
         # Graph learned topic edges ONLY from the clean sentence (火锅 connected to 打算, NOT 啊啊啊!)
         hits = self.graph.activate(["打算"], scene="chat")
         self.assertTrue(any(h["word"] == "火锅" for h in hits))
@@ -164,8 +150,8 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(classify_scene("Code.exe", "app.py - Visual Studio Code"), "code")
         self.assertEqual(classify_scene("Obsidian.exe", "Notes"), "writing")
 
-        id1 = self.storage.enqueue_staging("这个模型", ["这个", "模型"], "code", "window_switch", 301)
-        id2 = self.storage.enqueue_staging("性能不错", ["性能", "不错"], "code", "enter", 301)
+        id1 = self.storage.enqueue_staging("先看看", ["先", "看看"], "code", "window_switch", 301)
+        id2 = self.storage.enqueue_staging("这个模型性能不错", ["这个", "模型", "性能", "不错"], "code", "enter", 301)
         id3 = self.storage.enqueue_staging("测试测试", ["测试", "测试"], "code", "enter", 301)
 
         self.storage.update_settings(
@@ -177,28 +163,32 @@ class TestZrmFlowV3(unittest.TestCase):
             }
         )
         cloud = CloudHabitAnalyzer(self.storage, self.graph, self.policy)
-        cloud._call_cloud = lambda u, k, m, p: {  # type: ignore[method-assign]
-            "summary": "已拼合 1 组断句并丢弃 1 条测试噪声。",
-            "clean_sentences": [
-                {"text": "这个模型性能不错", "words": ["这个", "模型", "性能", "不错"], "scene": "code", "merged_ids": [id1, id2]}
-            ],
-            "discard_ids": [{"id": id3, "reason": "测试噪声"}],
+        cloud._call_cloud = Mock(return_value={
+            "clean_sentences": [{"id": 1, "words": ["这个", "模型", "性能", "不错"]}],
+            "discard_ids": [2],
             "promote_l4": [{"code": "lqch", "word": "流畅", "reason": "无歧义"}],
             "promote_l2_single": [{"prev_word": "可以", "trigger_code": "ma", "word": "吗", "reason": "疑问尾字"}],
             "domain_terms": [{"code": "jwgb", "word": "架构", "reason": "专业词"}],
             "graph_edges": [{"src": "模型", "dst": "性能", "edge_type": "topic", "weight": 1.6}],
             "demote_blacklist": [],
             "typo_rules": [],
-        }
+        })
         rep = cloud.run_analysis(apply_changes=True)
+        self.assertEqual(cloud._call_cloud.call_args.args[3], {"pending_staging": [
+            {"id": 1, "text": "这个模型性能不错"}, {"id": 2, "text": "测试测试"},
+        ]})
         self.assertEqual(rep["provider"], "cloud:deepseek-chat")
         self.assertEqual(self.storage.count_pending_staging(), 0)
         formal = self.storage.list_sentences(5)
         self.assertEqual(len(formal), 1)
         self.assertEqual(formal[0]["text"], "这个模型性能不错")
         stg_map = {s["id"]: s for s in self.storage.list_staging(status="", limit=10)}
-        self.assertEqual(stg_map[id1]["status"], "cleaned")
+        self.assertEqual(formal[0]["source"], "cloud_cleaned")
+        self.assertEqual(stg_map[id1]["status"], "discarded")
+        self.assertEqual(stg_map[id2]["status"], "cleaned")
         self.assertEqual(stg_map[id3]["status"], "discarded")
+        self.assertEqual(self.storage.list_l4_rules(), [])
+        self.assertEqual(self.storage.list_l2_rules(), [])
         hits = self.graph.activate(["模型"], scene="code")
         self.assertTrue(any(h["word"] == "性能" for h in hits))
 
@@ -210,22 +200,18 @@ class TestZrmFlowV3(unittest.TestCase):
         self.storage.upsert_l4_rule("dmnk", "whitelist", "电脑", 0.96, "user", "")
         self.storage.upsert_l4_rule("sfme", "whitelist", "什么", 0.96, "user", "")
 
-        # 1. 2+1 ("输入法" = suru 顶功 + fa L2单字) -> ZERO Space!
-        snap = self._type("surufa")
-        self.assertEqual(snap["committed_text"], "输入法")
-        self.assertEqual(snap["composing"], "")
-
-        # 2. L6 non-decomposable 3-char ("为什么" = wzsfme) -> exempts 5th-key push, 6-key auto-commits!
-        self.sb.reset()
-        snap = self._type("wzsfme")
-        self.assertEqual(snap["committed_text"], "为什么")
-        self.assertEqual(snap["composing"], "")
-
-        # 3. L8 non-decomposable 4-char ("乱七八糟" = lrqibazk) -> exempts 5th & 7th push, 8-key auto-commits!
-        self.sb.reset()
-        snap = self._type("lrqibazk")
-        self.assertEqual(snap["committed_text"], "乱七八糟")
-        self.assertEqual(snap["composing"], "")
+        # Known long words remain selectable until confirmation.
+        for code, word in (("surufa", "输入法"), ("wzsfme", "为什么"), ("lrqibazk", "乱七八糟")):
+            with self.subTest(code=code):
+                self.sb.reset()
+                snap = self._type(code)
+                self.assertTrue(snap["composing"])
+                self.assertNotEqual(snap["committed_text"], word)
+                if code != "surufa":
+                    self.assertEqual(snap["composing"], code)
+                snap = self._type(" ")
+                self.assertEqual(snap["committed_text"], word)
+                self.assertEqual(snap["composing"], "")
 
         # 4. One-click prune cleans stale low-weight items & keeps user_locked rules intact
         old_ts = time.time() - 120 * 86400
@@ -252,82 +238,57 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertIn("cn_dicts/base", Path(slim["slim_dict"]).read_text(encoding="utf-8"))
         self.assertIn("为什么", Path(slim["personal_dict"]).read_text(encoding="utf-8"))
 
-    def test_editorial_backspace_preserves_rules_and_auto_healing_after_v_undo(self) -> None:
+    def test_editorial_backspace_and_historical_feedback(self) -> None:
         self.storage.upsert_l2_rule("输入", "fa", "法", 0.97, "active", "user", "")
         self.storage.upsert_l4_rule("dmnk", "whitelist", "电脑", 0.96, "user", "")
+        for code, word in (("surufa", "输入法"), ("dmnk", "电脑")):
+            self.sb.reset()
+            self.assertEqual(self._type(code + " ")["committed_text"], word)
+            for length in reversed(range(len(word))):
+                snap = self.sb.process_key("Backspace")
+                self.assertEqual(snap["committed_text"], word[:length])
+            self.assertEqual(self._type(code + " ")["committed_text"], word)
+        self.assertEqual(self.storage.list_auto_commits(), [])
+        self.assertEqual(self.storage.list_l2_rules()[0]["status"], "active")
+        self.assertEqual(self.storage.list_l4_rules()[0]["mode"], "whitelist")
 
-        # 1. Editorial Backspace (user changing phrasing) must NEVER downgrade L2/L4 or hurt 顶功!
-        snap = self._type("surufa")
-        self.assertEqual(snap["committed_text"], "输入法")
-        # User decides to rephrase -> hits Backspace 3 times
-        for _ in range(3):
-            snap = self.sb.process_key("Backspace")
-        self.assertEqual(snap["committed_text"], "")
-        # Typing surufa again MUST STILL auto-commit cleanly without Space!
-        snap = self._type("surufa")
-        self.assertEqual(snap["committed_text"], "输入法")
-        self.assertEqual(snap["composing"], "")
-
-        # Same for L4 whitelist ("电脑" = dmnk): backspace & rephrase -> still auto-commits!
-        self.sb.reset()
-        snap = self._type("dmnk")
-        self.assertEqual(snap["committed_text"], "电脑")
-        self.sb.process_key("Backspace")
-        self.sb.process_key("Backspace")
-        snap = self._type("dmnk")
-        self.assertEqual(snap["committed_text"], "电脑")
-        # Verify the backspaced commits were marked 'edited' (neutral), NOT 'rejected'
-        verdicts = [ac["verdict"] for ac in self.storage.list_auto_commits(10)]
-        self.assertIn("edited", verdicts)
-        self.assertNotIn("rejected", verdicts)
-
-        # 2. Same-code DIFFERENT-word reselect after editorial backspace DOES catch real homophone mismatch
+        # Historical direct-commit records can still be reviewed explicitly.
         ev_id = "ev_homophone_test"
         self.storage.record_auto_commit(ev_id, "L4", "nide", "nide", "你的", ["你的", "泥的"], "", "", "general", "l4_habit", 0.94)
-        self.policy.ingest_event({"type": "editorial_backspace", "event_id": ev_id, "full_code": "nide", "wrong_text": "你的"})
-        self.policy.ingest_event(
-            {"type": "correction_pair", "event_id": ev_id, "wrong_code": "nide", "wrong_word": "你的", "right_code": "nide", "right_word": "泥的"}
-        )
-        ac_map = {a["event_id"]: a for a in self.storage.list_auto_commits(20)}
-        self.assertEqual(ac_map[ev_id]["verdict"], "rejected")
-        self.assertEqual(ac_map[ev_id]["corrected_to"], "泥的")
+        self.storage.mark_auto_commit_edited(ev_id)
+        self.assertEqual(self.storage.list_auto_commits()[0]["verdict"], "edited")
+        reviewed = self.storage.apply_verdict(ev_id, "rejected", "dashboard", "泥的")
+        self.assertEqual(reviewed["verdict"], "rejected")
+        self.assertEqual(reviewed["corrected_to"], "泥的")
 
-        # 3. Auto-healing after explicit v-undo on L2 ("输入|fa -> 法")
-        self.sb.reset()
-        self._type("surufa")
-        self.sb.process_key("v")  # Explicit undo downgrades 输入|fa
-        l2_map = {r["rule_key"]: r for r in self.storage.list_l2_rules()}
-        self.assertEqual(l2_map["输入|fa"]["status"], "downgraded")
-
-        # User manually types 输入 + fa -> 法 3 times -> rule automatically heals back to 'active'!
+        self.storage.record_auto_commit("ev_l2", "L2", "fa", "fa", "法", ["法"], "输入", "", "general", "l2_single", 0.95)
+        self.storage.apply_verdict("ev_l2", "rejected", "hotkey_v")
+        self.assertEqual(self.storage.list_l2_rules()[0]["status"], "downgraded")
         for _ in range(3):
-            self.sb.reset()
-            self._type("suruf")  # 5th-key push commits 输入, composing='f'
-            self._type("a")      # composing='fa' (no auto-commit while downgraded)
-            # Pick "法" from candidates (whether rank 1 via Space or rank 2 via u)
-            cands = self.sb.snapshot()["candidates"]
-            pick = next((c["label"] for c in cands if c["text"] == "法"), "u")
-            self.sb.process_key("Space" if pick == "␣" else pick)
-        l2_map = {r["rule_key"]: r for r in self.storage.list_l2_rules()}
-        self.assertEqual(l2_map["输入|fa"]["status"], "active")
-        # 4th time: surufa auto-commits 输入法 again with ZERO Space!
-        self.sb.reset()
-        snap = self._type("surufa")
-        self.assertEqual(snap["committed_text"], "输入法")
-        self.assertEqual(snap["composing"], "")
+            self.storage.record_normal_commit("fa", "法", selected_index=1, context_before="输入")
+        self.assertEqual(self.storage.list_l2_rules()[0]["status"], "active")
 
-        # 4. Auto-healing for L4 word_stats (never permanently dead after 1 rejection!)
-        self.storage.record_auto_commit("ev_l4_heal", "L4", "wfti", "wfti", "问题", ["问题", "文体"], "", "", "general", "l4_habit", 0.93)
-        self.storage.apply_verdict("ev_l4_heal", "rejected", "hotkey_v")
+        self.storage.record_auto_commit("ev_l4", "L4", "wfti", "wfti", "问题", ["问题", "文体"], "", "", "general", "l4_habit", 0.93)
+        self.storage.apply_verdict("ev_l4", "rejected", "hotkey_v")
         for _ in range(4):
             self.storage.record_normal_commit("wfti", "问题", selected_index=0, was_push=True)
-        pol = self.policy.build_policy()
-        self.assertTrue(pol["word_stats"]["wfti"]["auto_commit"])
+        self.assertEqual(self.storage.word_stats_for_codes(["wfti"])[0]["auto_rejects"], 1)
+        for _ in range(4):
+            self.storage.record_normal_commit("wfti", "问题", selected_index=1)
+        self.assertEqual(self.storage.word_stats_for_codes(["wfti"])[0]["auto_rejects"], 0)
+        self.assertFalse(self.policy.build_policy()["word_stats"]["wfti"]["auto_commit"])
+        self.assertNotIn("wfti", self.policy.build_policy()["pin_words"])
 
-    def test_native_abbrev_single_letter_lookup_and_yaml(self) -> None:
-        # 1. Native rime-ice speller/algebra abbrev rule present in double_pinyin.custom.yaml
+    def test_single_letter_lookup_without_multi_initial_abbreviation(self) -> None:
+        # Keep single-key shortcuts independent from multi-initial abbreviation.
         yaml_txt = (ROOT_DIR / "rime" / "double_pinyin.custom.yaml").read_text(encoding="utf-8")
-        self.assertIn("abbrev/^([a-z]).$/$1/", yaml_txt)
+        self.assertNotIn("abbrev/^([a-z]).$/$1/", yaml_txt)
+        self.assertIn("lua_translator@*zrm_flow_processor*shortcut", yaml_txt)
+        snap = self._type("d")
+        self.assertEqual(snap["committed_text"], "")
+        self.assertTrue(snap["candidates"])
+        self.assertTrue(all(len(c["text"]) == 1 for c in snap["candidates"]))
+        self.assertEqual(self._type("e")["composing"], "de")
 
         # 2. Sandbox mirrors native 8105 dictionary frequency lookup for single letters (no hardcoded patch)
         for seq, expected in [
@@ -362,14 +323,14 @@ class TestZrmFlowV3(unittest.TestCase):
         self.sb.reset()
         self.assertEqual(self._type("ai ")["committed_text"], "爱")
         self.sb.reset()
-        self.assertEqual(self._type("dmnk")["committed_text"], "电脑")
+        self.assertEqual(self._type("dmnk ")["committed_text"], "电脑")
 
     def test_english_habits_and_raw_logprobs_local_ai_prediction(self) -> None:
         # 1. double_pinyin.custom.yaml pins d->的 so d never defaults to 都
         yaml_txt = (ROOT_DIR / "rime" / "double_pinyin.custom.yaml").read_text(encoding="utf-8")
         self.assertIn('"d\\t的"', yaml_txt)
 
-        # 2. English words recorded via manual_commit enter english_habits & pin_words & graph
+        # 2. Retain explicitly chosen English spellings.
         self.policy.ingest_event({"type": "manual_commit", "code": "bug", "committed": "bug", "selected_index": 2})
         self.policy.ingest_event({"type": "manual_commit", "code": "bug", "committed": "bug", "selected_index": 2})
         self.policy.ingest_event({"type": "manual_commit", "code": "ai", "committed": "AI", "selected_index": 1})
@@ -379,13 +340,13 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(pol["english_habits"]["ai"]["word"], "AI")
         self.assertEqual(pol["pin_words"]["ai"], "AI")
 
-        # 3. LocalAIPredictor raw logprobs fusion produces L4 auto-commit + L2 high-certainty + EN boost
+        # 3. Live suggestions include all three categories without direct commits.
         self.local_ai._query_ollama = lambda txt, sc, st: [("流畅", 0.125), ("不错", 0.094), ("词", 0.718), ("bug", 0.095)]  # type: ignore[method-assign]
         snap = self.local_ai.trigger("这套输入法整体上非常", ["输入", "整体", "非常"], scene="chat", sync=True)
         self.assertIn("lqch", snap["l4_by_code"])
-        self.assertTrue(snap["l4_by_code"]["lqch"]["auto_commit"])
+        self.assertFalse(snap["l4_by_code"]["lqch"]["auto_commit"])
         self.assertIn("ci", snap["l2_by_code"])
-        self.assertTrue(snap["l2_by_code"]["ci"]["auto_commit"])
+        self.assertFalse(snap["l2_by_code"]["ci"]["auto_commit"])
         self.assertEqual(snap["en_by_code"]["bug"]["word"], "bug")
         lua_txt = (self.dir / "live_predictions.lua").read_text(encoding="utf-8")
         self.assertIn("en_by_code", lua_txt)
@@ -497,9 +458,11 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(cands[1]["label"], "u")
         self.assertEqual(cands[1]["comment"], "纠")
 
-        # 2. User taps 'u' -> confirms typo -> learns BOTH word typo ("cumg"->"出门") AND key confusion (final: g->f)!
+        # 2. The choice must survive until Enter before learning either signal.
         snap = self.sb.process_key("u")
         self.assertEqual(snap["committed_text"], "出门")
+        self.assertEqual(self.storage.list_typos(), [])
+        self.sb.process_key("Enter")
         typos = {t["wrong_code"]: t for t in self.storage.list_typos()}
         self.assertIn("cumg", typos)
         self.assertEqual(typos["cumg"]["word"], "出门")
@@ -508,22 +471,26 @@ class TestZrmFlowV3(unittest.TestCase):
         self.assertEqual(kcs.get(("final", "g", "f")), 1)
 
         # 3. Personal double-pinyin confusion learning (non-QWERTY-adjacent pair: final 'e' -> 'j', e.g. forgetting an=j!)
-        self.storage.record_key_confusion("final", "e", "j", delta=2)
         self.storage.upsert_l4_rule("shbj", "whitelist", "上班", 0.95, "user", "")
         self.sb.reset()
-        # Even WITHOUT live prediction and even though 'e' and 'j' are far apart on QWERTY,
-        # typing "shbe" matches learned personal final confusion (e->j) -> offers "上班" at position #2 (u)!
+        self.assertNotIn("上班", [c["text"] for c in self._type("shbe")["candidates"]])
+        self.storage.record_key_confusion("final", "e", "j", delta=2)
+        self.sb.reset()
+        # No ordinary full-word match for shbe. The correction can appear first,
+        # but only explicit confirmation may commit it.
         snap2 = self._type("shbe")
-        self.assertGreaterEqual(len(snap2["candidates"]), 2)
-        self.assertEqual(snap2["candidates"][1]["text"], "上班")
-        self.assertEqual(snap2["candidates"][1]["label"], "u")
-        self.assertEqual(snap2["candidates"][1]["comment"], "纠")
+        self.assertEqual(snap2["committed_text"], "")
+        self.assertEqual(snap2["candidates"][0]["text"], "上班")
+        self.assertEqual(snap2["candidates"][0]["comment"], "纠")
+        self.assertEqual(self._type(" ")["committed_text"], "上班")
 
 
 class TestZrmFlowServerV3(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.app = FlowApp(data_dir=Path(self.tmp.name), enable_win32_exec=False, enable_os_watch=False)
+        self.app.get_local_ai_status = Mock(return_value={"reachable": False, "has_model": False})
+        self.app.get_system_status = Mock(return_value={"rime_deployed": False, "weasel_installed": False})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -534,6 +501,27 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.server.server_close()
         self.app.stop()
         self.tmp.cleanup()
+
+    def test_manual_analysis_and_rebuild_do_not_erase_history(self):
+        def post(path, payload):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/{path}",
+                data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return json.load(response)
+
+        self.app.storage.upsert_l4_rule("zids", "pin", "自动")
+        rev = self.app.policy.export_lua()["version"]
+        scope = self.app.tracker.snapshot()["scope"]
+        self.assertTrue(post("settings", {"cloud_auto_interval_sentences": 0})["ok"])
+        self.assertEqual(self.app.storage.get_settings()["cloud_auto_interval_sentences"], 0)
+        self.assertEqual(self.app.tracker.snapshot()["scope"], scope)
+        self.assertEqual(self.app.policy.export_lua()["version"], rev)
+        self.assertGreater(post("policy/rebuild", {})["version"], rev)
+        self.assertEqual(self.app.policy.build_policy()["pin_words"]["zids"], "自动")
+        self.assertEqual((Path(self.tmp.name)/"policy_changes.dat").read_bytes(), b"")
+        self.assertTrue(post("settings", {"cloud_auto_interval_sentences": 15})["ok"])
+        self.assertEqual(self.app.storage.get_settings()["cloud_auto_interval_sentences"], 15)
 
     def test_misans_font_and_graph_apis(self) -> None:
         # 1. Serve MiSans font cleanly
@@ -596,7 +584,7 @@ class TestZrmFlowServerV3(unittest.TestCase):
         finally:
             reopened.close()
 
-    def test_single_instance_lock_and_staging_dedup(self) -> None:
+    def test_single_instance_lock_and_independent_repeated_messages(self) -> None:
         from core.app import ExclusiveHTTPServer, InstanceLock
 
         # 1. OS single-instance lock prevents two daemons sharing the same data_dir
@@ -620,25 +608,28 @@ class TestZrmFlowServerV3(unittest.TestCase):
         finally:
             srv1.server_close()
 
-        # 3. Back-to-back identical staging writes within 3s are deduplicated cleanly
+        # 3. Repeated short messages are distinct observations even within 3s.
         id1 = self.app.storage.enqueue_staging("打字快，按键少", ["打字", "按键"], "chat", "enter", 1)
         id2 = self.app.storage.enqueue_staging("打字快，按键少", ["打字", "按键"], "chat", "enter", 1)
         id3 = self.app.storage.enqueue_staging("下一句不同内容", ["下一", "内容"], "chat", "enter", 1)
-        self.assertEqual(id1, id2)
+        self.assertNotEqual(id1, id2)
         self.assertNotEqual(id1, id3)
-        self.assertEqual(self.app.storage.count_pending_staging(), 2)
+        self.assertEqual(self.app.storage.count_pending_staging(), 3)
 
     def test_top1_accuracy_metrics_and_active_l2_l68_mining(self) -> None:
         # 1. Dinggong-only normal commits accurately track top1 vs non_top1 + transition_stats
         self.app.storage.reset_all_learning(keep_ai_config=True)
         self.app.storage.update_settings({"cloud_ai_enabled": False, "l2_auto_promote": True})
         self.app.storage.record_normal_commit("suru", "输入", selected_index=0, was_push=True)
+        self.app.storage.record_normal_commit("suru", "输入")  # unknown rank
         self.app.storage.record_normal_commit("fa", "法", selected_index=0, context_before="输入")
         self.app.storage.record_normal_commit("suru", "输入", selected_index=0, was_push=False)
         self.app.storage.record_normal_commit("fa", "法", selected_index=1, no_num=True, context_before="输入")
         m = self.app.storage.get_metrics()
-        self.assertEqual(m["top1_commits"], 3)
+        self.assertEqual(m["top1_commits"], 2)
         self.assertEqual(m["non_top1_commits"], 1)
+        self.assertEqual(m["spaces_saved_push"], 1)
+        self.assertEqual(self.app.storage.word_stats_for_codes(["suru"])[0]["commits"], 1)
         trans = self.app.storage.list_transition_stats(20)
         self.assertTrue(any(t["prev_word"] == "输入" and t["code"] == "fa" and t["word"] == "法" and t["accepts"] == 2 for t in trans))
 
@@ -723,8 +714,9 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.assertEqual(sp_zero["total_chars"], 0)
 
     def test_two_layer_single_char_push_and_nasal_semantic_typo(self) -> None:
-        self.app.storage.reset_all_learning(keep_ai_config=True)
-        self.app.storage.update_settings({
+        store, policy = self.app.sim_storage, self.app.sandbox.policy
+        store.reset_all_learning(keep_ai_config=True)
+        store.update_settings({
             "l4_auto_commit": False,
             "l2_auto_commit": False,
             "l68_auto_commit": False,
@@ -736,13 +728,13 @@ class TestZrmFlowServerV3(unittest.TestCase):
         # 1. Layer 1: high-purity standalone particle single chars (le->了 100%, he->和 80% with collision hexn->核心)
         # Content chars (gj->干) & 3-key shorthand collisions (gjj->感觉) MUST NEVER silently auto-push!
         for _ in range(4):
-            self.app.storage.record_normal_commit("le", "了", 0)
-            self.app.storage.record_normal_commit("he", "和", 0)
+            store.record_normal_commit("le", "了", 0)
+            store.record_normal_commit("he", "和", 0)
         for _ in range(6):
-            self.app.storage.record_normal_commit("gj", "干", 0)
-        self.app.storage.record_normal_commit("gjj", "感觉", 0)
-        self.app.storage.record_normal_commit("hexn", "核心", 0)
-        pol = self.app.policy.build_policy()
+            store.record_normal_commit("gj", "干", 0)
+        store.record_normal_commit("gjj", "感觉", 0)
+        store.record_normal_commit("hexn", "核心", 0)
+        pol = policy.build_policy()
         self.assertIn("le", pol["single_push_map"])
         self.assertIn("he", pol["single_push_map"])
         self.assertNotIn("gj", pol["single_push_map"])
@@ -763,25 +755,25 @@ class TestZrmFlowServerV3(unittest.TestCase):
         self.assertEqual(snap_ex["composing"], "hex")
 
         # Retype learning: deleting pushed 'le' and typing 'leyi' learns 'ley' exemption automatically!
-        self.app.policy.ingest_event({
+        policy.ingest_event({
             "type": "correction_pair",
             "wrong_code": "le",
             "wrong_word": "了",
             "right_code": "leyi",
             "right_word": "乐意",
         })
-        self.assertTrue(self.app.policy.build_policy()["single_push_exemptions"].get("ley"))
+        self.assertTrue(policy.build_policy()["single_push_exemptions"].get("ley"))
 
         # 2. Layer 2: pseudo-word split (zoyi=座椅 -> retype zo=做 learns zoyi->做, then zoyi+g splits to 做+yig -> 做一个!)
-        self.app.storage.record_normal_commit("zoyi", "座椅", 0)
-        self.app.policy.ingest_event({
+        store.record_normal_commit("zoyi", "座椅", 0)
+        policy.ingest_event({
             "type": "correction_pair",
             "wrong_code": "zoyi",
             "wrong_word": "座椅",
             "right_code": "zo",
             "right_word": "做",
         })
-        self.assertIn("zoyi", self.app.policy.build_policy()["pseudo_split_map"])
+        self.assertIn("zoyi", policy.build_policy()["pseudo_split_map"])
         self.app.sandbox.reset()
         for ch in "zoyige ":
             snap_ps = self.app.sandbox.process_key("Space" if ch == " " else ch)
@@ -789,14 +781,17 @@ class TestZrmFlowServerV3(unittest.TestCase):
 
         # 3. Natural-Code front/back nasal final slip (shang ban = shbj -> mistyped shbh, an/ang j<->h)
         # Works even when user typed '上班' only twice & without needing live_predictions!
-        self.app.storage.record_normal_commit("shbj", "上班", 0)
-        self.app.storage.record_normal_commit("shbj", "上班", 0)
+        store.record_normal_commit("shbj", "上班", 0)
+        store.record_normal_commit("shbj", "上班", 0)
         self.app.sandbox.reset()
         for ch in "shbh":
             snap_t = self.app.sandbox.process_key(ch)
         self.assertGreaterEqual(len(snap_t["candidates"]), 2)
         self.assertEqual(snap_t["candidates"][1]["text"], "上班")
         self.assertEqual(snap_t["candidates"][1]["comment"], "纠")
+        self.assertEqual(self.app.storage.get_all_word_stats(), [])
+        self.assertEqual(self.app.storage.list_single_push_exemptions(), [])
+        self.assertEqual(self.app.storage.list_pseudo_splits(), [])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,4 @@
--- zrm_flow/ipc.lua
--- 零外部依赖、零阻塞 IPC：
--- 1) 事件追加写入 %LOCALAPPDATA%\zrm-flow\events.jsonl
--- 2) 紧急撤回命令原子写入 urgent_cmd.json，由伴侣进程毫秒级 Win32 执行
--- 3) 策略表 policy_cache.lua + 实时预测表 live_predictions.lua 毫秒热加载
-
+-- File-based IPC. The keyboard never calls a model or waits for the companion.
 local M = {}
 
 local cached_dir = nil
@@ -14,9 +9,6 @@ local last_policy_check = -999
 local cached_pred = nil
 local cached_pred_ver = nil
 local last_pred_check = -999
-
-local cached_alive = false
-local last_alive_check = -999
 
 local function sep()
     return package.config:sub(1, 1) or "\\"
@@ -95,7 +87,16 @@ function M.json_encode(val)
     return "null"
 end
 
+function M.get_scope()
+    local f = io.open(M.get_data_dir() .. sep() .. "scope.txt", "r")
+    if not f then return "" end
+    local token = f:read("*l") or ""
+    f:close()
+    return token
+end
+
 function M.append_event(ev)
+    if type(ev.scope) ~= "string" or ev.scope == "" then return end
     ev.ts = ev.ts or os.time()
     local line = M.json_encode(ev) .. "\n"
     local path = M.get_data_dir() .. sep() .. "events.jsonl"
@@ -106,47 +107,6 @@ function M.append_event(ev)
             f:close()
         end
     end)
-end
-
-function M.send_urgent_cmd(cmd)
-    cmd.ts = cmd.ts or os.time()
-    local payload = M.json_encode(cmd)
-    local dir = M.get_data_dir()
-    local s = sep()
-    local tmp = dir .. s .. "urgent_cmd.tmp"
-    local dst = dir .. s .. "urgent_cmd.json"
-    local ok = pcall(function()
-        local f = io.open(tmp, "w")
-        if f then
-            f:write(payload)
-            f:close()
-            os.remove(dst)
-            os.rename(tmp, dst)
-        end
-    end)
-    return ok
-end
-
-function M.is_companion_alive(ttl)
-    ttl = ttl or 10.0
-    local now = os.clock()
-    if (now - last_alive_check) < 2.0 then
-        return cached_alive
-    end
-    last_alive_check = now
-    local alive = false
-    pcall(function()
-        local f = io.open(M.get_data_dir() .. sep() .. "heartbeat.txt", "r")
-        if f then
-            local ts = tonumber(f:read("*a"))
-            f:close()
-            if ts and math.abs(os.time() - ts) <= ttl then
-                alive = true
-            end
-        end
-    end)
-    cached_alive = alive
-    return alive
 end
 
 local function load_seed_policy()
@@ -168,6 +128,52 @@ local function load_seed_policy()
     }
 end
 
+-- A warm session may skip several exports between checks. Parse only the
+-- contiguous suffix starting at our revision, validate it, then apply it.
+-- Replacing the English map also invalidates the processor's prefix index.
+local function apply_changes(path, target)
+    if not cached_policy_ver or not cached_policy then return false end
+    local file=io.open(path,"rb")
+    if not file then return false end
+    local data=file:read(32769)
+    file:close()
+    if not data or #data>32768 then return false end
+    local pos,revision,edits=1,cached_policy_ver,{}
+    while pos<=#data do
+        local from,to,n,body=data:match("^(%d+) (%d+) (%d+)\n()",pos)
+        if not body then return false end
+        pos=body+tonumber(n)
+        if pos>#data+1 or pos<=body then return false end
+        if from==revision then
+            local chunk=load(data:sub(body,pos-1),"policy changes","t",{})
+            if not chunk then return false end
+            local rows=chunk()
+            if type(rows)~="table" or #rows==0 then return false end
+            for _,row in ipairs(rows) do
+                if type(row)~="table" or type(row[2])~="string" or
+                    type(cached_policy[row[1]])~="table" then return false end
+                edits[#edits+1]=row
+            end
+            revision=to
+        elseif #edits>0 then
+            return false
+        end
+    end
+    if revision~=target or #edits==0 then return false end
+    local english
+    for _,row in ipairs(edits) do
+        local name,key,value=row[1],row[2],row[3]
+        if name=="english_habits" and not english then
+            english={}
+            for code,habit in pairs(cached_policy.english_habits) do english[code]=habit end
+            cached_policy.english_habits=english
+        end
+        cached_policy[name][key]=value
+    end
+    cached_policy.version=tonumber(target)
+    return true
+end
+
 function M.get_policy(interval)
     interval = interval or 1.2
     local now = os.clock()
@@ -175,34 +181,42 @@ function M.get_policy(interval)
         return cached_policy
     end
     last_policy_check = now
-
-    local dir, s = M.get_data_dir(), sep()
-    local disk_ver = nil
-    pcall(function()
-        local f = io.open(dir .. s .. "policy_version.txt", "r")
-        if f then
-            disk_ver = f:read("*l")
-            f:close()
-        end
-    end)
-    if disk_ver and disk_ver ~= cached_policy_ver then
-        local ok, loaded = pcall(function()
-            local chunk = loadfile(dir .. s .. "policy_cache.lua")
-            return chunk and chunk() or nil
-        end)
-        if ok and type(loaded) == "table" then
-            cached_policy = loaded
-            cached_policy_ver = disk_ver
-            return cached_policy
+    local base=M.get_data_dir() .. sep()
+    local f=io.open(base.."policy_version.txt","r")
+    local disk_ver
+    if f then
+        disk_ver=f:read("*l")
+        f:close()
+    end
+    if disk_ver and disk_ver:match("^%d+$") and disk_ver~=cached_policy_ver then
+        local ok,updated=pcall(apply_changes,base.."policy_changes.dat",disk_ver)
+        if ok and updated then
+            cached_policy_ver=disk_ver
+        else
+            -- Cold start, older daemon, history gap, or a deliberately full refresh.
+            local loaded,policy=pcall(function()
+                local chunk=loadfile(base.."policy_cache.lua")
+                return chunk and chunk()
+            end)
+            if loaded and type(policy)=="table" and tostring(policy.version)==disk_ver then
+                cached_policy,cached_policy_ver=policy,disk_ver
+            end
         end
     end
-    if not cached_policy then
-        cached_policy = load_seed_policy()
-    end
+    if not cached_policy then cached_policy=load_seed_policy() end
     return cached_policy
 end
 
-function M.get_live_predictions()
+function M.invalidate_predictions()
+    -- Keep the version, so the just-consumed hint is not read back while
+    -- Python is still processing this commit or edit.
+    cached_pred = nil
+    last_pred_check = -999
+end
+
+function M.get_live_predictions(scope)
+    scope = scope or M.get_scope()
+    if scope == "" then return nil end
     local now = os.clock()
     if (now - last_pred_check) >= 0.05 then
         last_pred_check = now
@@ -226,7 +240,7 @@ function M.get_live_predictions()
             end
         end
     end
-    if cached_pred then
+    if cached_pred and cached_pred.scope == scope then
         local ts = tonumber(cached_pred.ts) or 0
         local ttl = tonumber(cached_pred.ttl) or 25
         if math.abs(os.time() - ts) <= ttl then
@@ -234,6 +248,46 @@ function M.get_live_predictions()
         end
     end
     return nil
+end
+
+local counter=0
+function M.nonce()
+    counter=counter+1
+    return tostring(os.time()).."-"..tostring(math.floor(os.clock()*1000)).."-"..counter
+end
+
+function M.prefetch(scope,prefix,words)
+    if type(scope)~="string" or scope=="" then return end
+    local nonce=M.nonce()
+    local f=io.open(M.get_data_dir()..sep().."conditional.req","wb")
+    if not f then return end
+    f:write(M.json_encode({scope=scope,nonce=nonce,prefix=prefix,words=words}),"\n")
+    f:close()
+    return {scope=scope,nonce=nonce,prefix=prefix}
+end
+
+local reader=nil
+function M.whole_word(scope,req,raw)
+    if not req or req.scope~=scope or raw:sub(1,-2)~=req.prefix then return end
+    if not reader then
+        reader=io.open(M.get_data_dir()..sep().."conditional.tsv","rb")
+        if not reader then return end
+        reader:setvbuf("no")
+    end
+    reader:seek("set",0)
+    local data=reader:read(8192)
+    local n=data and tonumber(data:sub(1,4))
+    if not n or n<=0 or #data<4+n*2 or data:sub(5,4+n)~=data:sub(5+n,4+2*n) then return end
+    data=data:sub(5,4+n)
+    local sc,nonce,ts,model,gap,ms=data:match("^([^\t]+)\t([^\t]+)\t(%d+)\t([^\t]+)\t([%d.]+)\t([%d.]+)\n")
+    if sc~=scope or nonce~=req.nonce or not tonumber(ts) or not tonumber(gap)
+        or math.abs(os.time()-tonumber(ts))>1 then return end
+    local groups={}
+    for c,w,v in data:gmatch("\n([a-z]+)\t([^\n\t]+)\t([%d.%-]+)") do
+        groups[c]=groups[c] or {}
+        groups[c][w]=tonumber(v)
+    end
+    return {model=model,gap=tonumber(gap),ms=tonumber(ms),groups=groups}
 end
 
 return M

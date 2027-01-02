@@ -60,6 +60,14 @@ if ((-not $SkipRimeIce) -and (-not (Test-Path (Join-Path $TargetRimeDir "double_
 Write-Host "[3/4] 正在部署 流韵 (RimeFlow) 配置与 Lua 插件..." -ForegroundColor Yellow
 $FlowDataDir = Join-Path $env:USERPROFILE ".zrm-flow"
 if (-not (Test-Path $FlowDataDir)) { New-Item -ItemType Directory -Path $FlowDataDir -Force | Out-Null }
+$sourceDict = Join-Path $TargetRimeDir "cn_dicts\base.dict.yaml"
+if ((Test-Path -LiteralPath $sourceDict) -and (Get-Command python -ErrorAction SilentlyContinue)) {
+    $compiler = Join-Path $PSScriptRoot "build_lexicon.py"
+    & python -B -X utf8 $compiler --dict $sourceDict --output (Join-Path $FlowDataDir "lexicon")
+    if ($LASTEXITCODE -ne 0) { Write-Warning "词典索引生成失败，继续使用内置样例及原生候选。" }
+} else {
+    Write-Warning "未找到公开基础词表或 Python，暂用内置样例及原生候选。"
+}
 $customFiles = @("default.custom.yaml", "double_pinyin.custom.yaml", "weasel.custom.yaml")
 $backupDir = Join-Path $TargetRimeDir ("backup_zrm_flow_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
 $hasOld = $false

@@ -1,17 +1,9 @@
-"""
-Clean SQLite storage for zrm-flow:
-- Strict rhythm separation:
-  * l2_rules: 2-key single-character auto-commit ONLY (e.g. "我|de -> 的", "真的|ma -> 吗")
-  * l4_rules: 4-key two-character words (whitelist / domain / pin / blacklist)
-- Personal Knowledge Graph persistence (graph_nodes + graph_edges)
-- Completed sentence archive with scene labels (chat / code / writing / general)
-- Auto-commit feedback log, habit stats, typo rules, Dual-AI settings & reports
-"""
-
+"""SQLite storage. Legacy auto-commit history is read-only to the typing path."""
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -39,11 +31,13 @@ def default_data_dir() -> Path:
     return path
 
 
+DISABLED_COMMIT_FLAGS = {"l4_auto_commit", "l4_unique_auto_commit", "l2_auto_commit", "l68_auto_commit", "auto_commit_typo"}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
-    "l4_auto_commit": True,
-    "l4_unique_auto_commit": True,
-    "l2_auto_commit": True,
+    "l4_auto_commit": False,
+    "l4_unique_auto_commit": False,
+    "l2_auto_commit": False,
     "l2_auto_promote": False,
     "auto_push_5th_key": True,
     "single_push_enabled": True,
@@ -56,8 +50,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "undo_window_sec": 4.5,
     "sentence_idle_sec": 25.0,
     "window_draft_ttl_sec": 60.0,
-    "mouse_click_flush": True,
-    "l68_auto_commit": True,
+    "mouse_click_flush": False,
+    "l68_auto_commit": False,
     "prune_inactive_days": 90,
     "show_ai_badge": True,
 
@@ -78,6 +72,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cloud_ai_model": "gpt-4o-mini",
     "cloud_auto_interval_sentences": 15,
 }
+
+
+def context_suffixes(text: str, last: str) -> list[str]:
+    """Keep only short, uninterrupted Hanzi endings longer than the previous word."""
+    if not last or not text.endswith(last):
+        return []
+    return [text[-size:] for size in (6, 4)
+            if len(last) < size <= len(text) and re.fullmatch(r"[\u3400-\u9fff]+", text[-size:])]
 
 
 class FlowStorage:
@@ -137,15 +139,16 @@ class FlowStorage:
                 );
 
                 CREATE TABLE IF NOT EXISTS typo_rules (
-                    wrong_code TEXT PRIMARY KEY,
-                    correct_code TEXT DEFAULT '',
+                    wrong_code TEXT NOT NULL,
+                    correct_code TEXT NOT NULL DEFAULT '',
                     word TEXT NOT NULL,
                     occurrences INTEGER DEFAULT 1,
                     confidence REAL DEFAULT 0.88,
                     auto_commit INTEGER DEFAULT 0,
                     enabled INTEGER DEFAULT 1,
                     source TEXT DEFAULT 'auto',
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(wrong_code, correct_code, word)
                 );
 
                 CREATE TABLE IF NOT EXISTS auto_commits (
@@ -234,6 +237,16 @@ class FlowStorage:
                 CREATE INDEX IF NOT EXISTS idx_ge_src ON graph_edges(src);
                 CREATE INDEX IF NOT EXISTS idx_ge_weight ON graph_edges(weight DESC);
 
+                CREATE TABLE IF NOT EXISTS choice_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    choice_id TEXT UNIQUE NOT NULL,
+                    outcome TEXT NOT NULL,
+                    eligible INTEGER NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS choices_time ON choice_samples(created_at, id);
+
                 CREATE TABLE IF NOT EXISTS raw_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_type TEXT NOT NULL,
@@ -288,6 +301,24 @@ class FlowStorage:
                 """
             )
             # Clean migration if existing v2 DB had 2-char L2 rows or missing columns
+            # Preserve v1 choices while allowing one typo to refer to several words.
+            pk = [r["name"] for r in self._conn.execute("PRAGMA table_info(typo_rules)") if r["pk"]]
+            if pk == ["wrong_code"]:
+                self._conn.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE typo_multi (
+                        wrong_code TEXT NOT NULL, correct_code TEXT NOT NULL DEFAULT '',
+                        word TEXT NOT NULL, occurrences INTEGER DEFAULT 1, confidence REAL DEFAULT 0.88,
+                        auto_commit INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1,
+                        source TEXT DEFAULT 'auto', updated_at REAL NOT NULL,
+                        PRIMARY KEY(wrong_code, correct_code, word)
+                    );
+                    INSERT INTO typo_multi SELECT wrong_code, COALESCE(correct_code,''), word,
+                        occurrences, confidence, 0, enabled, source, updated_at FROM typo_rules;
+                    DROP TABLE typo_rules;
+                    ALTER TABLE typo_multi RENAME TO typo_rules;
+                    COMMIT;
+                """)
             cols_ac = {r["name"] for r in self._conn.execute("PRAGMA table_info(auto_commits)").fetchall()}
             if "sentence_before" not in cols_ac:
                 self._conn.execute("ALTER TABLE auto_commits ADD COLUMN sentence_before TEXT DEFAULT ''")
@@ -323,6 +354,7 @@ class FlowStorage:
                 )
             else:
                 self._conn.execute("DELETE FROM l2_rules WHERE length(word) != 1")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_l2_context ON l2_rules(prev_word, status)")
             cols_l2_now = {r["name"] for r in self._conn.execute("PRAGMA table_info(l2_rules)").fetchall()}
             if "heal_streak" not in cols_l2_now:
                 self._conn.execute("ALTER TABLE l2_rules ADD COLUMN heal_streak INTEGER DEFAULT 0")
@@ -382,6 +414,7 @@ class FlowStorage:
                         out[r["key"]] = json.loads(r["value_json"])
                     except json.JSONDecodeError:
                         pass
+            out.update(dict.fromkeys(DISABLED_COMMIT_FLAGS, False))
             return out
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -389,6 +422,8 @@ class FlowStorage:
             cur = self._conn.cursor()
             for k, v in updates.items():
                 if k in DEFAULT_SETTINGS:
+                    if k in DISABLED_COMMIT_FLAGS:
+                        v = False
                     cur.execute(
                         "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)",
                         (k, json.dumps(v, ensure_ascii=False)),
@@ -404,6 +439,19 @@ class FlowStorage:
                 (key, delta),
             )
             self._conn.commit()
+
+    def add_rhythm(self, counts: dict[str, int]) -> None:
+        if not counts:
+            return
+        day = int(time.strftime("%Y%m%d"))
+        with self._lock, self._conn:
+            previous = self._conn.execute("SELECT val FROM metrics WHERE key='rhythm_date'").fetchone()
+            if not previous or previous[0] != day:
+                self._conn.execute("DELETE FROM metrics WHERE key GLOB 'daily_*'")
+                self._conn.execute("INSERT OR REPLACE INTO metrics(key,val) VALUES('rhythm_date',?)", (day,))
+            self._conn.executemany(
+                "INSERT INTO metrics(key,val) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET val=val+excluded.val",
+                [(prefix+key, value) for key,value in counts.items() for prefix in ("flow_", "daily_")])
 
     def get_metrics(self) -> dict[str, int]:
         with self._lock:
@@ -424,11 +472,6 @@ class FlowStorage:
             return 0
         now = time.time()
         with self._lock:
-            last = self._conn.execute(
-                "SELECT id, text, created_at FROM staging_sentences ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            if last and last["text"] == t and (now - float(last["created_at"] or 0.0)) < 3.0:
-                return int(last["id"])
             cur = self._conn.execute(
                 """
                 INSERT INTO staging_sentences
@@ -518,6 +561,22 @@ class FlowStorage:
             ]
 
     # ---------- Raw events ----------
+    def save_choice(self, row: dict[str, Any]) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO choice_samples(choice_id,outcome,eligible,data_json,created_at) VALUES(?,?,?,?,?)",
+                (row["id"],row["outcome"],int(row["eligible"]),json.dumps(row,ensure_ascii=False),row["time"]),
+            )
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    def choices(self, limit: int = 5000) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data_json FROM choice_samples ORDER BY created_at DESC,id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [json.loads(row[0]) for row in reversed(rows)]
+
     def log_raw_event(self, event_type: str, payload: dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
@@ -647,6 +706,11 @@ class FlowStorage:
         self, code: str, mode: str, word: str = "", confidence: float = 0.96, source: str = "user", reason: str = ""
     ) -> None:
         with self._lock:
+            if source not in ("user", "user_locked") and self._conn.execute(
+                "SELECT 1 FROM l4_rules WHERE code=? AND (source IN ('user','user_locked') OR mode IN ('pin','blacklist'))",
+                (code.strip().lower(),),
+            ).fetchone():
+                return
             self._conn.execute(
                 "INSERT OR REPLACE INTO l4_rules (code, mode, word, confidence, source, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (code.strip().lower(), mode, word.strip(), float(confidence), source, reason, time.time()),
@@ -680,6 +744,10 @@ class FlowStorage:
             return False
         rk = f"{pw}|{tc}"
         with self._lock:
+            if source not in ("user", "user_locked") and self._conn.execute(
+                "SELECT 1 FROM l2_rules WHERE rule_key=? AND source IN ('user','user_locked')", (rk,)
+            ).fetchone():
+                return False
             self._conn.execute(
                 """
                 INSERT INTO l2_rules
@@ -736,6 +804,10 @@ class FlowStorage:
         if (len(w) == 3 and len(c) == 6) or (len(w) == 4 and len(c) == 8):
             lvl = "L6" if len(w) == 3 else "L8"
             with self._lock:
+                if source not in ("user", "user_locked") and self._conn.execute(
+                    "SELECT 1 FROM l68_rules WHERE code=? AND source IN ('user','user_locked')", (c,)
+                ).fetchone():
+                    return False
                 self._conn.execute(
                     "INSERT OR REPLACE INTO l68_rules (code, level, word, confidence, source, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (c, lvl, w, float(confidence), source, reason, time.time()),
@@ -814,6 +886,7 @@ class FlowStorage:
                 "DELETE FROM l68_rules WHERE updated_at < ? AND source NOT IN ('user_locked', 'user', 'seed', 'user_approved')",
                 (cutoff,),
             ).rowcount
+            self._conn.execute("DELETE FROM choice_samples WHERE created_at < ?", (cutoff,))
             c6 = self._conn.execute("DELETE FROM raw_events WHERE created_at < ?", (cutoff,)).rowcount
             c7 = self._conn.execute(
                 "DELETE FROM staging_sentences WHERE status != 'pending' AND created_at < ?", (cutoff,)
@@ -847,6 +920,7 @@ class FlowStorage:
                 "sentences",
                 "graph_nodes",
                 "graph_edges",
+                "choice_samples",
                 "raw_events",
                 "analysis_reports",
                 "l2_rules",
@@ -914,28 +988,32 @@ class FlowStorage:
                     """
                     INSERT INTO typo_rules (wrong_code, correct_code, word, occurrences, confidence, auto_commit, enabled, source, updated_at)
                     VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
-                    ON CONFLICT(wrong_code) DO UPDATE SET
+                    ON CONFLICT(wrong_code, correct_code, word) DO UPDATE SET
                         correct_code = CASE WHEN excluded.correct_code != '' THEN excluded.correct_code ELSE typo_rules.correct_code END,
                         word = excluded.word,
                         occurrences = typo_rules.occurrences + 1,
                         confidence = MIN(0.99, MAX(typo_rules.confidence, excluded.confidence) + 0.03),
                         updated_at = excluded.updated_at
                     """,
-                    (wc, cc, word.strip(), float(confidence), int(auto_commit), int(enabled), source, now),
+                    (wc, cc, word.strip(), float(confidence), 0, int(enabled), source, now),
                 )
             else:
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO typo_rules (wrong_code, correct_code, word, occurrences, confidence, auto_commit, enabled, source, updated_at)
-                    VALUES (?, ?, ?, COALESCE((SELECT occurrences FROM typo_rules WHERE wrong_code = ?), 1), ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, COALESCE((SELECT occurrences FROM typo_rules WHERE wrong_code = ? AND correct_code = ? AND word = ?), 1), ?, ?, ?, ?, ?)
                     """,
-                    (wc, cc, word.strip(), wc, float(confidence), int(auto_commit), int(enabled), source, now),
+                    (wc, cc, word.strip(), wc, cc, word.strip(), float(confidence), 0, int(enabled), source, now),
                 )
             self._conn.commit()
 
-    def delete_typo(self, wrong_code: str) -> None:
+    def delete_typo(self, wrong_code: str, correct_code: str | None = None, word: str | None = None) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM typo_rules WHERE wrong_code = ?", (wrong_code.strip().lower(),))
+            if correct_code is not None and word is not None:
+                self._conn.execute("DELETE FROM typo_rules WHERE wrong_code=? AND correct_code=? AND word=?",
+                                   (wrong_code.strip().lower(), correct_code, word))
+            else:
+                self._conn.execute("DELETE FROM typo_rules WHERE wrong_code = ?", (wrong_code.strip().lower(),))
             self._conn.commit()
 
     def list_typos(self) -> list[dict[str, Any]]:
@@ -944,7 +1022,8 @@ class FlowStorage:
             out = []
             for r in rows:
                 d = dict(r)
-                d["auto_commit"] = bool(d["auto_commit"])
+                d["auto_commit"] = False
+                d["rule_id"] = json.dumps([d["wrong_code"], d["correct_code"], d["word"]], ensure_ascii=False)
                 d["enabled"] = bool(d["enabled"])
                 out.append(d)
             return out
@@ -973,9 +1052,10 @@ class FlowStorage:
     def learn_key_confusions_from_pair(self, wrong_code: str, correct_code: str) -> bool:
         wc = (wrong_code or "").strip().lower()
         cc = (correct_code or "").strip().lower()
-        if len(wc) != 4 or len(cc) != 4 or wc == cc or not (wc.isalpha() and cc.isalpha()):
+        from core.keymap import is_slip
+        if not is_slip(wc, cc):
             return False
-        diffs = [i for i in range(4) if wc[i] != cc[i]]
+        diffs = [i for i in range(len(wc)) if wc[i] != cc[i]]
         if len(diffs) != 1:
             return False
         idx = diffs[0]
@@ -1118,6 +1198,13 @@ class FlowStorage:
 
     def upsert_graph_edge(self, src: str, dst: str, edge_type: str, delta_weight: float = 0.5) -> None:
         with self._lock:
+            if delta_weight <= 0:
+                self._conn.execute(
+                    "UPDATE graph_edges SET weight=MAX(0.05,weight+?), updated_at=? WHERE src=? AND dst=? AND edge_type=?",
+                    (delta_weight, time.time(), src, dst, edge_type),
+                )
+                self._conn.commit()
+                return
             self._conn.execute(
                 """
                 INSERT INTO graph_edges (src, dst, edge_type, weight, hits, updated_at)
@@ -1326,10 +1413,11 @@ class FlowStorage:
         self,
         code: str,
         word: str,
-        selected_index: int = 0,
+        selected_index: int = -1,
         was_push: bool = False,
         no_num: bool = False,
         context_before: str = "",
+        clause: str = "",
     ) -> bool:
         """
         Records a normal/pushed commit AND runs self-healing:
@@ -1337,6 +1425,13 @@ class FlowStorage:
         - 3 consecutive clean hits of a downgraded L2 rule (context_before|code -> word) automatically reactivate it!
         Returns True if any rule auto-healed.
         """
+        # Passive pushes are not confirmations. An unobserved rank must not
+        # enter the top-1 denominator or strengthen a previously demoted rule.
+        if was_push:
+            self.inc_metric("spaces_saved_push", 1)
+            return False
+        if selected_index < 0:
+            return False
         now = time.time()
         healed = False
         with self._lock:
@@ -1368,12 +1463,16 @@ class FlowStorage:
                 )
                 healed = True
 
-            # Record 2-code single-char contextual transition & auto-heal downgraded L2 rules
-            if context_before and len(code) == 2 and len(word) == 1:
+            # Record explicit contextual choices. Only a matching L2 rule can heal.
+            if context_before and len(code) in (2, 4, 6, 8) and len(word) * 2 == len(code):
                 pw = context_before.strip()
                 lc = code.strip().lower()
                 if pw:
-                    self._conn.execute(
+                    # Longer conditioning is only used for 4/6/8-code choices.
+                    # Query the longest repeated context rather than counting
+                    # a single decision as three independent confirmations.
+                    contexts = [pw] + (context_suffixes(clause, pw) if len(lc) >= 4 else [])
+                    self._conn.executemany(
                         """
                         INSERT INTO transition_stats (prev_word, code, word, accepts, rejects, last_seen)
                         VALUES (?, ?, ?, 1, 0, ?)
@@ -1381,7 +1480,7 @@ class FlowStorage:
                             accepts = accepts + 1,
                             last_seen = excluded.last_seen
                         """,
-                        (pw, lc, word, now),
+                        [(ctx, lc, word, now) for ctx in contexts],
                     )
                 rk = f"{pw}|{lc}"
                 l2 = self._conn.execute(
@@ -1409,8 +1508,6 @@ class FlowStorage:
             self.inc_metric("top1_commits", 1)
         else:
             self.inc_metric("non_top1_commits", 1)
-        if was_push:
-            self.inc_metric("spaces_saved_push", 1)
         if no_num:
             self.inc_metric("no_number_selects", 1)
         return healed
@@ -1422,6 +1519,28 @@ class FlowStorage:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def word_stats_for_codes(self, codes: list[str]) -> list[dict[str, Any]]:
+        keys = sorted(set(codes))
+        rows = []
+        with self._lock:
+            for start in range(0, len(keys), 500):
+                batch = keys[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows.extend(dict(r) for r in self._conn.execute(
+                    f"SELECT * FROM word_stats WHERE code IN ({marks})", batch))
+        return rows
+
+    def transitions_for_context(self, prev_word: str, limit: int = 32) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM transition_stats WHERE prev_word=? ORDER BY (accepts-rejects) DESC, last_seen DESC LIMIT ?",
+                (prev_word, max(0, limit)))]
+
+    def active_l2_for_context(self, prev_word: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM l2_rules WHERE prev_word=? AND status='active'", (prev_word,))]
 
     def get_all_word_stats(self) -> list[dict[str, Any]]:
         with self._lock:

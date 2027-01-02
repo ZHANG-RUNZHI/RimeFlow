@@ -16,6 +16,10 @@ web-src/node_modules/
 .zrm-flow/
 live_predictions.lua
 policy_data.lua
+policy_changes.dat*
+policy_version.txt*
+conditional.req
+conditional.tsv
 events.jsonl
 
 # OS / IDE
@@ -23,3 +27,6 @@ events.jsonl
 Thumbs.db
 .vscode/
 .idea/
+.preview/
+.runtime/
+.runtime-cuda/

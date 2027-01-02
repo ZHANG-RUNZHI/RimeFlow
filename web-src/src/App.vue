@@ -106,7 +106,7 @@
             <template v-if="localStatus.reachable && localStatus.has_model">
               {{ localStatus.model }}
               <template v-if="localStatus.loaded">
-                · {{ localStatus.vram_mb > 0 ? `${localStatus.vram_mb}MB 显存` : "CPU 模式" }}
+                · {{ computeLabel }}
               </template>
             </template>
             <template v-else>图谱模式</template>
@@ -118,7 +118,7 @@
           </a-tag>
 
           <a-tag :color="sysStatus.rime_deployed ? 'green' : 'orangered'">
-            {{ sysStatus.rime_deployed ? "Rime 同步中" : "Rime 待部署" }}
+            {{ sysStatus.preview ? "2.1 开发预览 · 独立数据" : sysStatus.rime_deployed ? "已检测到 Rime 配置" : "Rime 待部署" }}
           </a-tag>
         </a-space>
       </a-layout-header>
@@ -149,7 +149,7 @@
 
             <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
               <a-statistic
-                :title="accuracyTitle"
+                title="首选上屏占比"
                 :value="accuracyNum"
                 :precision="1"
                 placeholder="--"
@@ -161,7 +161,7 @@
             </a-card>
 
             <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
-              <a-statistic title="累计节省按键" :value="totalSavedKeys" :value-style="{ fontWeight: 700 }" />
+              <a-statistic title="预计节省按键" :value="totalSavedKeys" :value-style="{ fontWeight: 700 }" />
               <div class="kpi-sub" :title="savedKeysTooltip">{{ savedKeysSub }}</div>
             </a-card>
 
@@ -171,7 +171,7 @@
                 :value="metrics.no_number_selects || 0"
                 :value-style="{ fontWeight: 700 }"
               />
-              <div class="kpi-sub">u / i 选词累计次数</div>
+              <div class="kpi-sub">非数字键选词次数</div>
             </a-card>
 
             <a-card :bordered="true" :body-style="{ padding: '14px 16px' }">
@@ -184,9 +184,10 @@
             </a-card>
           </div>
 
-          <a-card class="full-card" title="实时输入测试">
+          <a-card class="full-card" :title="sandbox.isolated ? '独立输入模拟器' : '输入模拟器'">
             <template #extra>
               <a-space size="small">
+                <a-button @click="rhythmVisible = true">输入统计</a-button>
                 <a-select
                   :model-value="sandbox.sentence?.scene || 'general'"
                   style="width: 110px"
@@ -206,29 +207,33 @@
             </template>
 
             <a-space wrap class="toolbar-row">
-              <a-button @click="playSeq('jntmwlmmxwyule,buxdcumf')">上下文联想</a-button>
-              <a-button @click="playSeq('surufa')">二加一连打</a-button>
-              <a-button @click="playSeq('hkysa ')">单字母候选</a-button>
-              <a-button @click="playSeq('wzsfme')">三字固定词</a-button>
-              <a-button @click="playSeq('lrqibazk')">四字固定词</a-button>
-              <a-button @click="playSeq('wo de')">二码单字</a-button>
-              <a-button @click="playSeq('nide')">同音选词</a-button>
+              <a-button @click="playSeq('jntmdetmqihfhk ')">全码连打</a-button>
+              <a-button @click="playSeq('jntmd tmqihfhk ')">一码手选</a-button>
+              <a-button @click="playSeq('tshwsijx')">童话世界</a-button>
+              <a-button @click="playSeq('tshwsijm')">通话时间</a-button>
+              <a-button @click="playSeq('wzsfme')">三字词</a-button>
+              <a-button @click="playSeq('sijm')">同音选词</a-button>
+              <a-button @click="playSeq([...'sijm', 'Tab'])">翻页测试</a-button>
             </a-space>
 
             <div
               ref="sbBoxRef"
               class="sandbox-box"
               tabindex="0"
+              role="textbox"
+              aria-label="自然码输入模拟器"
+              aria-describedby="sandbox-keys"
               @keydown="onSandboxKeydown"
             >
               <span>{{ sandbox.committed_text || "" }}</span>
               <span v-if="sandbox.composing" class="sb-composing">{{ sandbox.composing }}</span>
+              <span v-if="sandbox.pending_keys" class="code-pill" title="选词后接回的按键">{{ sandbox.pending_keys }}</span>
               <span class="sb-caret" />
             </div>
 
             <div class="cand-strip">
               <template v-if="!sandbox.composing">
-                <span style="color: #86909c">点击上方输入框开始输入自然码</span>
+                <span style="color: #86909c">切到英文键盘，在上方试打自然码。{{ sandbox.isolated ? "此处使用示例词表，不写入个人学习记录。" : "" }}</span>
               </template>
               <template v-else-if="!sandbox.candidates?.length">
                 <span class="code-pill">{{ sandbox.composing }}</span>
@@ -248,35 +253,17 @@
                   v-if="sandbox.total_pages > 1"
                   style="margin-left: auto; font-size: 13px; color: #86909c"
                 >
-                  {{ sandbox.page }}/{{ sandbox.total_pages }} · v 翻页
+                  {{ sandbox.page }}/{{ sandbox.total_pages }} · {{ sandbox.previous_page_key }} 上一页 · {{ sandbox.next_page_key }} 下一页
                 </span>
               </template>
             </div>
 
-            <a-alert
-              v-if="sandbox.undo_banner"
-              type="warning"
-              style="margin-top: 12px"
-              :show-icon="false"
-            >
-              {{ sandbox.undo_banner.level }} 已上屏「<strong>{{ sandbox.undo_banner.committed }}</strong>」· 按
-              <strong>v</strong> 撤回并还原 <span class="code-pill">{{ sandbox.undo_banner.trigger_code }}</span>
-              锁定标准四码
-              <template v-if="sandbox.undo_banner.level === 'L4' && sandbox.undo_banner.candidates?.[1]">
-                · u→{{ sandbox.undo_banner.candidates[1] }}
-                <template v-if="sandbox.undo_banner.candidates?.[2]">
-                  / i→{{ sandbox.undo_banner.candidates[2] }}
-                </template>
-              </template>
-            </a-alert>
-
-            <a-alert
-              v-if="sandbox.normal_4key_lock"
-              type="info"
-              style="margin-top: 12px"
-              :show-icon="false"
-            >
-              标准四码锁定中（完成本词后自动解除）
+            <div id="sandbox-keys" class="sb-meta-bar">
+              <span>空格选首项 · 偶数码后 u / i 选二、三项 · Tab 下一页 · v 上一页</span>
+              <span style="color: #86909c">首页奇数码后 u / i / v 继续拼写</span>
+            </div>
+            <a-alert v-if="sandbox.pending_keys" type="info" :show-icon="false">
+              请选择当前候选，再接回暂存的按键。退格先删除暂存键。
             </a-alert>
 
             <div class="sb-meta-bar">
@@ -284,7 +271,7 @@
                 <span style="color: #86909c">当前句：</span>
                 <strong>{{ sandbox.sentence?.text || "—" }}</strong>
               </span>
-              <span style="color: #86909c">{{ sandbox.last_action || "就绪" }}</span>
+              <span style="color: #86909c">{{ sandbox.last_action || "就绪" }}{{ sysStatus.preview && localStatus.mode === "gguf" ? (localStatus.error ? " · 整词模型未加载" : localStatus.loaded ? (state.settings?.local_ai_enabled ? " · 整词模型已就绪" : " · 整词预测已关闭") : " · 正在加载整词模型") : "" }}</span>
             </div>
 
             <div class="sb-meta-bar">
@@ -294,7 +281,7 @@
                   <a-tag
                     v-for="(it, idx) in sandbox.live_predictions.items"
                     :key="idx"
-                    :color="it.level === 'L2' ? 'arcoblue' : it.auto_commit ? 'green' : 'gray'"
+                    :color="it.level === 'L2' ? 'arcoblue' : 'gray'"
                   >
                     <strong>{{ it.word }}</strong>
                     <span style="font-family: var(--arc-mono); margin: 0 4px">{{ it.code }}</span>
@@ -315,7 +302,7 @@
 
         <!-- ==================== PAGE 2: FEEDBACK ==================== -->
         <div v-show="page === 'feedback'" class="page-panel">
-          <a-card class="full-card" title="自动上屏记录">
+          <a-card class="full-card" title="历史上屏反馈">
             <template #extra>
               <a-space>
                 <a-select v-model="fbLevel" style="width: 124px" @change="refresh">
@@ -774,7 +761,7 @@
                   <a-input v-model="newSinglePush.word" placeholder="单字（如 了）" style="width: 120px" />
                   <a-input v-model="newSinglePush.code" placeholder="二码（留空自动生成）" style="width: 168px" />
                   <a-select v-model="newSinglePush.mode" style="width: 112px">
-                    <a-option value="allow">启用顶功</a-option>
+                    <a-option value="allow">允许顶功</a-option>
                     <a-option value="block">禁止顶功</a-option>
                   </a-select>
                   <a-button type="primary" @click="addSinglePush">保存</a-button>
@@ -820,7 +807,7 @@
                       <a-table-column title="状态" :width="96">
                         <template #cell="{ record }">
                           <a-tag class="tag-md" :color="record.active ? 'green' : 'gray'">
-                            {{ record.active ? "生效" : "已屏蔽" }}
+                            {{ record.active ? "可参与" : "已屏蔽" }}
                           </a-tag>
                         </template>
                       </a-table-column>
@@ -863,7 +850,7 @@
 
               <a-tab-pane
                 key="pseudo_split"
-                :title="`伪词拆解与前缀保护 (${pseudoSplits.length + singlePushExemptions.length})`"
+                :title="`拆词记录与前缀保护 (${pseudoSplits.length + singlePushExemptions.length})`"
               >
                 <div class="grid-2-fill">
                   <div class="page-panel">
@@ -1124,7 +1111,7 @@
                       :pagination="tablePagination"
                       :scroll="{ y: '100%' }"
                       :scrollbar="true"
-                      row-key="wrong_code"
+                      row-key="rule_id"
                       size="medium"
                     >
                       <template #columns>
@@ -1137,18 +1124,14 @@
                           <template #cell="{ record }"><strong>{{ record.word }}</strong></template>
                         </a-table-column>
                         <a-table-column title="次数" data-index="occurrences" :width="72" />
-                        <a-table-column title="直出" :width="72">
+                        <a-table-column title="正码" :width="100">
                           <template #cell="{ record }">
-                            <a-switch
-                              size="small"
-                              :model-value="record.auto_commit"
-                              @change="(v) => toggleTypo(record, v)"
-                            />
+                            <span class="code-pill">{{ record.correct_code || "—" }}</span>
                           </template>
                         </a-table-column>
                         <a-table-column title="操作" :width="84">
                           <template #cell="{ record }">
-                            <a-button class="tbl-btn" size="mini" status="danger" @click="delTypo(record.wrong_code)">
+                            <a-button class="tbl-btn" size="mini" status="danger" @click="delTypo(record)">
                               删除
                             </a-button>
                           </template>
@@ -1210,13 +1193,13 @@
         <!-- ==================== PAGE 9: MODELS ==================== -->
         <div v-show="page === 'models'" class="page-panel">
           <div class="grid-2">
-            <a-card title="本地模型（Ollama）">
+            <a-card :title="localStatus.mode === 'gguf' ? '本地模型（整词重排）' : '本地模型（Ollama）'">
               <template #extra>
                 <a-tag :color="localStatus.reachable && localStatus.has_model ? 'green' : 'orangered'">
                   <template v-if="localStatus.reachable && localStatus.has_model">
                     {{ localStatus.model }}
                     <template v-if="localStatus.loaded">
-                      · {{ localStatus.vram_mb > 0 ? `${localStatus.vram_mb}MB` : "CPU 运行" }}
+                      · {{ computeLabel }}
                     </template>
                   </template>
                   <template v-else>离线图谱模式</template>
@@ -1224,14 +1207,22 @@
               </template>
 
               <div class="setting-row">
-                <span>启用本地实时预测</span>
+                <span>启用本地模型预测（关闭后仍可使用图谱）</span>
                 <a-switch v-model="form.local_ai_enabled" @change="saveSettings" />
               </div>
               <div class="setting-row">
-                <span>仅使用 CPU 运行</span>
+                <span>仅使用 CPU 运行{{ localStatus.mode === 'gguf' ? '（重启后台生效）' : '' }}</span>
                 <a-switch v-model="form.local_ai_cpu_only" @change="saveSettings" />
               </div>
 
+              <div v-if="localStatus.mode === 'gguf'" class="status-note">
+                <template v-if="localStatus.restart_needed">已保存设备偏好，重启流韵后台后切换。</template>
+                <template v-else-if="localStatus.fallback === 'low_vram'">启动时可用显存不足，本次使用 CPU。</template>
+                <template v-else-if="localStatus.fallback">本次未能启动 CUDA，已回退到 CPU。</template>
+                <template v-else-if="localStatus.loaded">当前使用 {{ computeLabel }}，推理线程数为 {{ localStatus.threads }}。</template>
+                <template v-else>{{ localStatus.error ? "整词模型未加载" : "正在加载整词模型" }}</template>
+              </div>
+              <template v-else>
               <div class="field-block" style="margin-top: 14px">
                 <label class="field-label">服务地址</label>
                 <a-input v-model="form.local_ai_url" />
@@ -1262,6 +1253,7 @@
                   {{ localBenchOut.text }}
                 </span>
               </div>
+              </template>
             </a-card>
 
             <a-card title="云端模型（OpenAI 兼容）">
@@ -1290,7 +1282,7 @@
                   <a-input v-model="form.cloud_ai_model" />
                 </div>
                 <div class="field-block">
-                  <label class="field-label">自动分析间隔（句数）</label>
+                  <label class="field-label">每隔几句整理（0 为手动）</label>
                   <a-input-number
                     v-model="form.cloud_auto_interval_sentences"
                     :min="0"
@@ -1318,7 +1310,6 @@
           <a-card title="上屏与断句设置">
             <template #extra>
               <a-space>
-                <a-button @click="applyPurePushPreset">顶功优先</a-button>
                 <a-button type="primary" @click="saveSettings">保存设置</a-button>
               </a-space>
             </template>
@@ -1326,76 +1317,27 @@
             <div class="strategy-cols">
               <div>
                 <div class="setting-row">
-                  <span>启用智能预测</span>
+                  <span>启用流韵辅助</span>
                   <a-switch v-model="form.enabled" />
                 </div>
                 <div class="setting-row">
-                  <span>四码自动上屏</span>
-                  <a-switch v-model="form.l4_auto_commit" />
+                  <span>动态八码顶功</span>
+                  <a-switch v-model="form.auto_push_5th_key" :disabled="!form.enabled" />
                 </div>
                 <div class="setting-row">
-                  <span>三/四字词自动上屏</span>
-                  <a-switch v-model="form.l68_auto_commit" />
+                  <span>语义双拼纠错建议</span>
+                  <a-switch v-model="form.semantic_typo_enabled" :disabled="!form.enabled" />
                 </div>
                 <div class="setting-row">
-                  <span>二码单字自动上屏</span>
-                  <a-switch v-model="form.l2_auto_commit" />
-                </div>
-                <div class="setting-row">
-                  <span>二码规则自动生效</span>
-                  <a-switch v-model="form.l2_auto_promote" />
-                </div>
-                <div class="setting-row">
-                  <span>五码顶功上屏</span>
-                  <a-switch v-model="form.auto_push_5th_key" />
-                </div>
-                <div class="setting-row">
-                  <span>语义双拼纠错</span>
-                  <a-switch v-model="form.semantic_typo_enabled" />
+                  <span>自动启用学到的二码候选规则</span>
+                  <a-switch v-model="form.l2_auto_promote" :disabled="!form.enabled" />
                 </div>
               </div>
 
               <div>
                 <div class="setting-row">
-                  <span>高频单字三码顶功</span>
-                  <a-switch v-model="form.single_push_enabled" />
-                </div>
-                <div class="setting-row">
-                  <span>五码伪词拆解兜底</span>
-                  <a-switch v-model="form.pseudo_split_enabled" />
-                </div>
-                <div class="setting-row">
-                  <span>唯一候选自动上屏</span>
-                  <a-switch v-model="form.l4_unique_auto_commit" />
-                </div>
-                <div class="setting-row">
-                  <span>点击发送自动断句</span>
+                  <span title="鼠标点击可能只是移动光标。开启后，点击可能中断当前草稿。">鼠标点击中断草稿</span>
                   <a-switch v-model="form.mouse_click_flush" />
-                </div>
-                <div class="setting-row">
-                  <span>
-                    自动上屏阈值
-                    <strong style="color: #165dff; font-family: var(--arc-mono); margin-left: 6px">
-                      {{ Number(form.auto_commit_threshold || 0.9).toFixed(2) }}
-                    </strong>
-                  </span>
-                  <a-slider
-                    v-model="form.auto_commit_threshold"
-                    :min="0.75"
-                    :max="0.99"
-                    :step="0.01"
-                    style="width: 156px"
-                  />
-                </div>
-                <div class="setting-row">
-                  <span>v 键撤回时限（秒）</span>
-                  <a-input-number
-                    v-model="form.undo_window_sec"
-                    :min="1.5"
-                    :max="10"
-                    :step="0.5"
-                    style="width: 108px"
-                  />
                 </div>
                 <div class="setting-row">
                   <span>停顿断句时间（秒）</span>
@@ -1419,6 +1361,9 @@
                 </div>
               </div>
             </div>
+            <div class="sb-meta-bar">
+              <span>顶功只在继续输入时确认前段，最多看八码。单个字母用空格确认，纠错建议需手选。</span>
+            </div>
           </a-card>
         </div>
 
@@ -1426,7 +1371,15 @@
         <div v-show="page === 'reports'" class="page-panel">
           <a-card class="full-card" title="习惯分析报告">
             <template #extra>
-              <a-button type="primary" :loading="analyzing" @click="runCloudAnalysis">立即整理分析</a-button>
+              <a-space>
+                <a-tag>待整理 {{ pendingStgCount }} 句</a-tag>
+                <span :title="analysisInterval ? '关闭后由你决定何时整理，日常选词和纠错仍会学习' : '开启后按设置的句数整理，默认每 15 句一次'">
+                  {{ analysisInterval ? '每 ' + analysisInterval + ' 句自动整理' : '仅手动整理' }}
+                </span>
+                <a-switch :model-value="analysisInterval > 0" :loading="changingAnalysis"
+                          aria-label="自动整理" @change="toggleAnalysis" />
+                <a-button type="primary" :loading="analyzing" @click="runCloudAnalysis">立即整理分析</a-button>
+              </a-space>
             </template>
             <div class="table-fill">
               <a-table
@@ -1460,6 +1413,15 @@
 
         <!-- ==================== PAGE 12: DEPLOY ==================== -->
         <div v-show="page === 'deploy'" class="page-panel">
+          <a-card class="section-card" title="个人输入策略">
+            <a-space wrap>
+              <a-button :loading="rebuildingPolicy" :disabled="!sysStatus.incremental_policy || sysStatus.preview"
+                        @click="rebuildPolicy">重建输入策略</a-button>
+              <span v-if="sysStatus.preview" class="status-note">独立预览不修改正式版策略。</span>
+              <span v-else-if="!sysStatus.incremental_policy" class="status-note">后台仍在使用旧版，下次启动流韵后启用增量更新。</span>
+              <span v-else class="status-note">平时只读变化的词频和规则。偏好未生效时可重建，下一次输入可能稍慢。</span>
+            </a-space>
+          </a-card>
           <a-card class="section-card" title="数据清理与重置">
             <a-space wrap>
               <a-select v-model="pruneDays" style="width: 152px">
@@ -1522,6 +1484,30 @@
       </a-layout-content>
     </a-layout>
   </a-layout>
+  <a-modal v-model:visible="rhythmVisible" title="输入统计" :width="680" :footer="false" :body-style="{ maxHeight: '70vh', overflow: 'auto' }">
+    <a-space direction="vertical" fill size="large">
+      <a-space>
+        <a-radio-group type="button" v-model="rhythmPeriod">
+          <a-radio value="today">今天</a-radio>
+          <a-radio value="total">升级以来</a-radio>
+        </a-radio-group>
+        <span class="kpi-sub">已上屏 {{ rhythm.chars || 0 }} 个汉字 · 仅统计正式输入</span>
+      </a-space>
+      <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px">
+        <a-statistic v-for="item in rhythmRates" :key="item.label" :title="item.label"
+          :value="item.value ?? undefined" :precision="item.precision" placeholder="—" />
+      </div>
+      <a-descriptions :column="2" bordered size="small">
+        <a-descriptions-item v-for="item in rhythmCounts" :key="item[0]" :label="item[1]">
+          {{ rhythm[item[0]] || 0 }}
+        </a-descriptions-item>
+      </a-descriptions>
+      <div style="color: var(--color-text-3); font-size: 13px; line-height: 1.8">
+        每百字按累计上屏汉字计算。改选指手动选择非首项或纠错项。连续输入包含空格确认首项和正常顶功，遇到改选、退格、断句、切换输入框或停顿超过 30 秒重新计算。<br />
+        纠错提示按后续按键确认可见的候选页计数。重输和撤销只追踪 6 秒内的紧邻操作，也可能包含主动改写。
+      </div>
+    </a-space>
+  </a-modal>
 </template>
 
 <script setup>
@@ -1560,6 +1546,10 @@ const graphView = ref("topic");
 const pruneDays = ref(90);
 const pruneResult = ref("");
 const analyzing = ref(false);
+const changingAnalysis = ref(false);
+const rebuildingPolicy = ref(false);
+const analysisInterval = computed(() => Number(state.value.settings?.cloud_auto_interval_sentences ?? 0));
+let previousInterval = 15;
 const benching = ref(false);
 const testingCloud = ref(false);
 const localBenchOut = ref(null);
@@ -1581,18 +1571,10 @@ const form = reactive({
   cloud_ai_model: "gpt-4o-mini",
   cloud_auto_interval_sentences: 15,
   enabled: true,
-  l4_auto_commit: true,
-  l68_auto_commit: true,
-  l2_auto_commit: true,
   l2_auto_promote: false,
   auto_push_5th_key: true,
-  single_push_enabled: true,
-  pseudo_split_enabled: true,
   semantic_typo_enabled: true,
-  l4_unique_auto_commit: true,
-  mouse_click_flush: true,
-  auto_commit_threshold: 0.9,
-  undo_window_sec: 4.5,
+  mouse_click_flush: false,
   sentence_idle_sec: 25,
   window_draft_ttl_sec: 60,
 });
@@ -1608,8 +1590,30 @@ const newBlCode = ref("");
 const newTypo = reactive({ wrong_code: "", correct_code: "", word: "" });
 
 const localStatus = computed(() => state.value.local_ai || {});
+const computeLabel = computed(() => {
+  const info = localStatus.value;
+  if (info.mode === "gguf") return info.device === "cuda" ? "GPU · CUDA" : "CPU 模式";
+  return info.vram_mb > 0 ? `${info.vram_mb}MB 显存` : "CPU 模式";
+});
 const sysStatus = computed(() => state.value.system || {});
 const metrics = computed(() => state.value.metrics || {});
+const rhythmVisible = ref(false);
+const rhythmPeriod = ref("today");
+const rhythm = computed(() => state.value.rhythm?.[rhythmPeriod.value] || {});
+const rhythmRates = computed(() => [
+  { label: "每百字退格次数", value: rhythm.value.erase_rate, precision: 2 },
+  { label: "每百字手动改选", value: rhythm.value.select_rate, precision: 2 },
+  { label: "平均连续输入字数", value: rhythm.value.average, precision: 1 },
+]);
+const rhythmCounts = [
+  ["erase_code", "编码中退格"], ["erase_text", "上屏后删除"],
+  ["retype", "退码后重输"], ["select", "手动改选"],
+  ["push", "顶功上屏"], ["push_retype", "顶功后删除重输"],
+  ["offer", "纠错提示"], ["pick", "采纳纠错"],
+  ["swap_offer", "倒序提示"], ["swap_pick", "采纳倒序纠错"],
+  ["pick_undo", "采纳后撤销"], ["blocked", "纠错拦下顶功"],
+  ["push_undo", "顶功后删除"], ["lookahead", "后续编码改选上屏"],
+];
 const typingSpeed = computed(() => state.value.typing_speed || {});
 const sandbox = computed(() => state.value.sandbox || {});
 const autoCommits = computed(() => state.value.auto_commits || []);
@@ -1640,7 +1644,7 @@ const totalSavedKeys = computed(() => {
 const savedKeysSub = computed(() => {
   const m = metrics.value;
   const direct = (m.keys_saved_l2 || 0) + (m.spaces_saved_l4 || 0) + (m.spaces_saved_l68 || 0);
-  return `直出 ${direct} · 顶功 ${m.spaces_saved_push || 0}`;
+  return `历史直出 ${direct} · 顶功 ${m.spaces_saved_push || 0}`;
 });
 
 const savedKeysTooltip = computed(() => {
@@ -1679,42 +1683,16 @@ const graphSub = computed(
     }`
 );
 
-const isDinggongOnly = computed(() => {
-  const st = state.value.settings || form;
-  return !st.l4_auto_commit && !st.l2_auto_commit && !st.l68_auto_commit;
-});
-
-const useAutoAccuracy = computed(() => {
-  const a = metrics.value.total_approves || 0;
-  const r = metrics.value.total_rejects || 0;
-  return !isDinggongOnly.value && a + r > 0;
-});
-
-const accuracyTitle = computed(() => (useAutoAccuracy.value ? "上屏准确率" : "首选命中率"));
-
 const accuracyNum = computed(() => {
-  if (useAutoAccuracy.value) {
-    const a = metrics.value.total_approves || 0;
-    const r = metrics.value.total_rejects || 0;
-    return Number(((a / (a + r)) * 100).toFixed(1));
-  }
   const t1 = metrics.value.top1_commits || 0;
   const nt1 = metrics.value.non_top1_commits || 0;
   return t1 + nt1 > 0 ? Number(((t1 / (t1 + nt1)) * 100).toFixed(1)) : undefined;
 });
 
 const accuracySub = computed(() => {
-  if (useAutoAccuracy.value) {
-    const a = metrics.value.total_approves || 0;
-    const r = metrics.value.total_rejects || 0;
-    const t1 = metrics.value.top1_commits || 0;
-    const nt1 = metrics.value.non_top1_commits || 0;
-    const topStr = t1 + nt1 > 0 ? ` · 首选 ${((t1 / (t1 + nt1)) * 100).toFixed(1)}%` : "";
-    return `确认 ${a} · 纠正 ${r}${topStr}`;
-  }
   const t1 = metrics.value.top1_commits || 0;
   const nt1 = metrics.value.non_top1_commits || 0;
-  return `首选 ${t1} · 改选 ${nt1}`;
+  return `首选 ${t1} · 其他 ${nt1}`;
 });
 
 const modelOptions = computed(() => {
@@ -1734,11 +1712,11 @@ const deployRows = computed(() => {
     {
       name: "小狼毫 + 雾凇大词库",
       ok: !!sysStatus.value.rime_deployed,
-      statusText: sysStatus.value.rime_deployed ? "已部署" : "待部署",
+      statusText: sysStatus.value.preview ? "独立预览" : sysStatus.value.rime_deployed ? "已部署" : "待部署",
       cmd: `powershell -ExecutionPolicy Bypass -File "${root}\\scripts\\deploy_rime.ps1" -InstallWeasel`,
     },
     {
-      name: "本地轻量 Ollama (qwen2.5:0.5b)",
+      name: localStatus.value.mode === "gguf" ? `本地整词模型 (${localStatus.value.model})` : "本地轻量 Ollama (qwen2.5:0.5b)",
       ok: !!(localStatus.value.reachable && localStatus.value.has_model),
       statusText: localStatus.value.reachable && localStatus.value.has_model ? "运行中" : "未启动",
       cmd: `powershell -ExecutionPolicy Bypass -File "${root}\\scripts\\setup_local_ai.ps1" -Model qwen2.5:0.5b`,
@@ -1820,25 +1798,21 @@ function syncSettingsForm(s, force = false) {
   form.cloud_ai_model = s.cloud_ai_model || "";
   form.cloud_auto_interval_sentences = Number(s.cloud_auto_interval_sentences ?? 15);
   form.enabled = !!s.enabled;
-  form.l4_auto_commit = !!s.l4_auto_commit;
-  form.l68_auto_commit = s.l68_auto_commit !== false;
-  form.l2_auto_commit = !!s.l2_auto_commit;
   form.l2_auto_promote = !!s.l2_auto_promote;
-  form.auto_push_5th_key = !!s.auto_push_5th_key;
+  form.auto_push_5th_key = s.auto_push_5th_key !== false;
   form.semantic_typo_enabled = s.semantic_typo_enabled !== false;
-  form.l4_unique_auto_commit = !!s.l4_unique_auto_commit;
   form.mouse_click_flush = !!s.mouse_click_flush;
-  form.auto_commit_threshold = Number(s.auto_commit_threshold ?? 0.9);
-  form.undo_window_sec = Number(s.undo_window_sec ?? 4.5);
   form.sentence_idle_sec = Number(s.sentence_idle_sec ?? 25);
   form.window_draft_ttl_sec = Number(s.window_draft_ttl_sec ?? 60);
 }
 
 async function refresh(forceSettings = false) {
+  const revision = sandboxRevision;
   const url = `/api/state?verdict=${encodeURIComponent(fbVerdict.value)}&level=${encodeURIComponent(
     fbLevel.value
   )}&graph_q=${encodeURIComponent(graphQuery.value)}&graph_view=${encodeURIComponent(graphView.value)}`;
   const data = await api(url);
+  if (sandboxPending || revision !== sandboxRevision) data.sandbox = state.value.sandbox;
   state.value = data;
   syncSettingsForm(data.settings, forceSettings);
 }
@@ -1865,7 +1839,7 @@ function altCandidates(rec) {
 }
 
 function endReasonLabel(r) {
-  return { punct: "标点", enter: "回车", mouse_click: "鼠标发送", window_switch: "切屏超时", idle: "停顿" }[r] || r;
+  return { punct: "标点", enter: "回车", mouse_click: "鼠标点击", window_switch: "切屏超时", idle: "停顿" }[r] || r;
 }
 
 function sentenceSourceLabel(s) {
@@ -1961,7 +1935,7 @@ async function toggleSinglePush(rec, mode) {
     body: JSON.stringify({ code: rec.code, word: rec.word || "", mode }),
   });
   if (res.ok) {
-    Message.success(mode === "block" ? "已屏蔽该单字顶功" : "已启用该单字顶功");
+    Message.success(mode === "block" ? "已屏蔽该单字顶功" : "已允许该单字参与顶功");
     refresh();
   }
 }
@@ -2054,22 +2028,10 @@ async function addTypo() {
   refresh();
 }
 
-async function toggleTypo(rec, checked) {
-  await api("/api/typos", {
-    method: "POST",
-    body: JSON.stringify({
-      wrong_code: rec.wrong_code,
-      correct_code: rec.correct_code,
-      word: rec.word,
-      auto_commit: checked,
-    }),
-  });
-  Message.success("已更新");
-  refresh();
-}
 
-async function delTypo(wc) {
-  await api("/api/typos/" + encodeURIComponent(wc), { method: "DELETE" });
+async function delTypo(record) {
+  const query = new URLSearchParams({ correct_code: record.correct_code, word: record.word });
+  await api("/api/typos/" + encodeURIComponent(record.wrong_code) + "?" + query, { method: "DELETE" });
   refresh();
 }
 
@@ -2110,6 +2072,40 @@ async function clearStaging() {
   Message.success("已清空待整理列表");
 }
 
+async function toggleAnalysis(enabled) {
+  if (changingAnalysis.value) return;
+  if (analysisInterval.value > 0) previousInterval = analysisInterval.value;
+  changingAnalysis.value = true;
+  try {
+    const interval = enabled ? previousInterval : 0;
+    const res = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ cloud_auto_interval_sentences: interval }),
+    });
+    if (!res.ok) throw new Error();
+    state.value.settings.cloud_auto_interval_sentences = interval;
+    form.cloud_auto_interval_sentences = interval;
+    Message.success(enabled ? `每 ${interval} 句整理一次` : "已切换到手动整理，选词与纠错继续学习");
+  } catch {
+    Message.error("未能切换整理方式，请重试");
+  } finally {
+    changingAnalysis.value = false;
+  }
+}
+
+async function rebuildPolicy() {
+  rebuildingPolicy.value = true;
+  try {
+    const res = await api("/api/policy/rebuild", { method: "POST", body: "{}" });
+    if (!res.ok) throw new Error();
+    Message.success("已重建输入策略，输入法将在下次检查时读取");
+  } catch {
+    Message.error("策略重建失败，请稍后重试");
+  } finally {
+    rebuildingPolicy.value = false;
+  }
+}
+
 async function runCloudAnalysis() {
   analyzing.value = true;
   try {
@@ -2125,20 +2121,12 @@ async function runCloudAnalysis() {
 }
 
 async function saveSettings() {
-  await api("/api/settings", { method: "POST", body: JSON.stringify({ ...form }) });
-  Message.success("已保存并热同步");
+  const res = await api("/api/settings", { method: "POST", body: JSON.stringify({ ...form }) });
+  if (res.error || res.ok === false) return Message.error(res.error || "保存失败");
+  Message.success("设置已保存");
   refresh(true);
 }
 
-async function applyPurePushPreset() {
-  form.l4_auto_commit = false;
-  form.l68_auto_commit = false;
-  form.l2_auto_commit = false;
-  form.l4_unique_auto_commit = false;
-  form.auto_push_5th_key = true;
-  await saveSettings();
-  Message.success("已切换为顶功优先");
-}
 
 async function benchLocalAI() {
   benching.value = true;
@@ -2231,44 +2219,71 @@ async function copyText(txt) {
   }
 }
 
-async function setScene(scene) {
-  const res = await api("/api/sandbox/scene", { method: "POST", body: JSON.stringify({ scene }) });
-  if (res.ok) state.value = { ...state.value, sandbox: res.sandbox };
+// Keep key ordering even when the backend is busy. Never overwrite a newer
+// keystroke with a slower /state refresh or a cancelled example.
+let sandboxQueue = Promise.resolve();
+let sandboxPending = 0;
+let sandboxRevision = 0;
+let exampleRun = 0;
+
+function sandboxAction(action, payload = {}) {
+  sandboxPending++;
+  sandboxRevision++;
+  sandboxQueue = sandboxQueue.then(async () => {
+    try {
+      const res = await api(`/api/sandbox/${action}`, { method: "POST", body: JSON.stringify(payload) });
+      if (!res.ok || !res.sandbox) throw new Error(res.error || "模拟输入未成功");
+      state.value = { ...state.value, sandbox: res.sandbox };
+      return true;
+    } catch (err) {
+      Message.error(err.message || "模拟输入失败");
+      return false;
+    } finally {
+      sandboxRevision++;
+      sandboxPending--;
+    }
+  });
+  return sandboxQueue;
+}
+
+function setScene(scene) {
+  exampleRun++;
+  return sandboxAction("scene", { scene });
 }
 
 async function mouseSend() {
-  const res = await api("/api/sandbox/mouse-send", { method: "POST", body: "{}" });
-  if (res.ok && res.state) state.value = res.state;
-  Message.info("已加入待整理列表");
+  exampleRun++;
+  if (await sandboxAction("mouse-send")) Message.info(sandbox.value.last_action);
 }
 
-async function sbReset() {
-  const res = await api("/api/sandbox/reset", { method: "POST", body: "{}" });
-  if (res.ok) state.value = { ...state.value, sandbox: res.sandbox };
+function sbReset() {
+  exampleRun++;
   sbBoxRef.value?.focus();
+  return sandboxAction("reset");
 }
 
-async function onSandboxKeydown(e) {
-  if (e.ctrlKey || e.altKey || e.metaKey) return;
+function onSandboxKeydown(e) {
+  if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
   const k = e.key;
-  if (!(/^[a-zA-Z]$/.test(k) || [" ", "Backspace", "Enter", "Escape", ",", "."].includes(k))) return;
+  if (k === "Tab") {
+    if (e.shiftKey || !sandbox.value.composing || !sandbox.value.candidates?.length) return;
+  } else if (!(/^[a-zA-Z1-3]$/.test(k) || [" ", "Backspace", "Enter", "Escape", ",", ".", "!", "?", ";", ":", "-", "="].includes(k))) {
+    return;
+  }
   e.preventDefault();
-  const res = await api("/api/sandbox/key", {
-    method: "POST",
-    body: JSON.stringify({ key: /^[A-Z]$/.test(k) ? k.toLowerCase() : k }),
-  });
-  if (res.ok) state.value = { ...state.value, sandbox: res.sandbox };
+  exampleRun++;
+  sandboxAction("key", { key: /^[A-Z]$/.test(k) ? k.toLowerCase() : k });
 }
 
 async function playSeq(seq) {
+  const run = ++exampleRun;
   sbBoxRef.value?.focus();
-  await sbReset();
-  for (const ch of seq) {
-    const res = await api("/api/sandbox/key", { method: "POST", body: JSON.stringify({ key: ch }) });
-    if (res.ok) state.value = { ...state.value, sandbox: res.sandbox };
-    await new Promise((r) => setTimeout(r, 125));
+  if (!(await sandboxAction("reset"))) return;
+  for (const key of seq) {
+    if (run !== exampleRun || page.value !== "sandbox") return;
+    if (!(await sandboxAction("key", { key }))) return;
+    await new Promise((resolve) => setTimeout(resolve, 125));
   }
-  refresh();
 }
 
 let timer = null;

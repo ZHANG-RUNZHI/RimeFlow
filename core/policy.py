@@ -1,19 +1,22 @@
 r"""
 L2 (single-char) / L4 (2-char) Policy Compiler & Event Router for zrm-flow.
-Atomically exports %LOCALAPPDATA%\zrm-flow\policy_cache.lua for Rime Lua hot-reloading.
+Atomically exports %USERPROFILE%\.zrm-flow\policy_cache.lua for Rime Lua hot-reloading.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from core.context_tracker import SentenceTracker
+from core.context_tracker import SentenceTracker, SENTENCE_END_CHARS
+from core import feedback
 from core.graph import PersonalGraph
+from core.keymap import canonical, is_slip
 from core.storage import FlowStorage, default_data_dir
 from core.zrm_codec import load_char_pinyin
 
@@ -61,6 +64,39 @@ def to_lua_value(val: Any, indent: int = 0) -> str:
     return "nil"
 
 
+# The candidate thread reads only a short chain, never an unbounded event log.
+MAX_DELTA_BYTES = 32 * 1024
+
+
+def _policy_delta(old: dict[str, Any], new: dict[str, Any]) -> bytes:
+    """Length-delimited Lua table of changed map entries. A missing value deletes a key."""
+    rows = []
+    for name, values in new.items():
+        if name == "version" or values == old.get(name):
+            continue
+        before = old[name]
+        for key in before.keys() | values.keys():
+            if before.get(key) != values.get(key):
+                rows.append([name, key, values.get(key)])
+                if len(rows) > 128:
+                    return b""
+    body = ("return " + to_lua_value(rows)).encode("utf-8")
+    header = f"{old['version']} {new['version']} {len(body)}\n".encode("ascii")
+    return header + body if len(header) + len(body) <= MAX_DELTA_BYTES else b""
+
+
+def warm_file(path: Path) -> None:
+    """Move the first read of a newly replaced Windows file off the key path."""
+    if os.name != "nt":
+        return
+    try:
+        with path.open("rb", buffering=0) as stream:
+            stream.read(128)
+    except OSError:
+        # A best-effort hint, never a requirement for publishing data.
+        pass
+
+
 class PolicyCompiler:
     def __init__(
         self,
@@ -74,11 +110,14 @@ class PolicyCompiler:
         self.tracker = tracker
         self.data_dir = data_dir or default_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.conditional_enabled = False
+        self._export_lock = threading.Lock()
         self._version = int(time.time() * 1000)
+        self._published: dict[str, Any] | None = None
+        self._deltas: list[bytes] = []
 
     def build_policy(self) -> dict[str, Any]:
         settings = self.storage.get_settings()
-        threshold = float(settings.get("auto_commit_threshold", 0.90))
 
         l4_whitelist: dict[str, dict[str, Any]] = {}
         blacklist: dict[str, bool] = {}
@@ -138,23 +177,12 @@ class PolicyCompiler:
                 }
                 if low_c not in pin_words:
                     pin_words[low_c] = best["word"]
-            can_auto = (
-                len(code) == 4
-                and len(best["word"]) == 2
-                and (not is_en)
-                and code not in blacklist
-                and best["commits"] >= 3
-                and (
-                    (best["auto_rejects"] == 0 and conf >= threshold)
-                    or (streak >= 3 and best["auto_rejects"] <= 1 and conf >= max(0.82, threshold - 0.05))
-                )
-            )
-            if code not in pin_words and best["non_top1"] >= 2 and (best["commits"] / total) >= 0.65:
-                pin_words[code] = best["word"]
             word_stats[code] = {
                 "word": best["word"],
                 "confidence": conf,
-                "auto_commit": can_auto,
+                "auto_commit": False,
+                "candidates": [{"word": e["word"], "commits": e["commits"]}
+                               for e in sorted(entries, key=lambda r: -r["commits"])[:6]],
                 "commits": best["commits"],
                 "streak": streak,
             }
@@ -174,18 +202,23 @@ class PolicyCompiler:
             }
             if len(c) >= 6:
                 l68_prefixes[c[:4]] = True
+                l68_prefixes[c[:5]] = True
             if len(c) == 8:
                 l68_prefixes[c[:6]] = True
+                l68_prefixes[c[:7]] = True
 
         typo_map: dict[str, dict[str, Any]] = {}
         for t in self.storage.list_typos():
             if t["enabled"]:
-                typo_map[t["wrong_code"]] = {
+                item = {
                     "word": t["word"],
                     "correct_code": t["correct_code"],
                     "confidence": float(t["confidence"]),
-                    "auto_commit": bool(t["auto_commit"]),
+                    "auto_commit": False,
+                    "occurrences": t["occurrences"],
                 }
+                group = typo_map.setdefault(t["wrong_code"], {**item, "candidates": []})
+                group["candidates"].append(item)
 
         # Personal double-pinyin key confusion pairs (activated on 1st confirmed slip since #2 never steals #1)
         key_confusions: dict[str, int] = {}
@@ -226,6 +259,9 @@ class PolicyCompiler:
             if k in settings
         }
 
+        scoring = self.conditional_enabled and settings["local_ai_enabled"]
+        lua_settings["conditional_enabled"] = bool(scoring and settings["local_predict_l4"])
+        lua_settings["conditional_chars"] = bool(scoring and settings["local_predict_l2"])
         self._version += 1
         return {
             "version": self._version,
@@ -239,6 +275,8 @@ class PolicyCompiler:
             "english_habits": english_habits,
             "pin_words": pin_words,
             "word_stats": word_stats,
+            "pair_preferences": (feedback.pair_preferences(self.storage.choices(256), word_stats)
+                                 if any(len(c)==8 for c in word_stats) else {}),
             "typo_map": typo_map,
             "key_confusions": key_confusions,
             "single_push_map": sp_data["single_push_map"],
@@ -393,23 +431,44 @@ class PolicyCompiler:
         l68 = {r["code"]: r for r in self.storage.list_l68_rules()}
         return self._compute_single_push_data(settings, by_code, l4_wl, dom, pin, l68, bl)["overview"]
 
-    def export_lua(self) -> dict[str, Any]:
-        policy = self.build_policy()
-        content = (
-            "-- Auto-generated by zrm-flow.\n"
-            f"-- Updated {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            "return " + to_lua_value(policy, 0) + "\n"
-        )
-        lua_tmp = self.data_dir / "policy_cache.lua.tmp"
-        lua_dst = self.data_dir / "policy_cache.lua"
-        ver_tmp = self.data_dir / "policy_version.txt.tmp"
-        ver_dst = self.data_dir / "policy_version.txt"
+    def export_lua(self, *, rebuild: bool = False) -> dict[str, Any]:
+        """Publish a compatible snapshot and a bounded fast path for warm Lua sessions."""
+        with self._export_lock:
+            policy = self.build_policy()
+            last = self._published
+            if (not rebuild and last is not None and
+                    all(value == last.get(name) for name, value in policy.items() if name != "version")
+                    and (self.data_dir / "policy_cache.lua").is_file()
+                    and (self.data_dir / "policy_version.txt").is_file()):
+                policy["version"] = last["version"]
+                return policy
 
-        lua_tmp.write_text(content, encoding="utf-8")
-        os.replace(lua_tmp, lua_dst)
-        ver_tmp.write_text(str(policy["version"]), encoding="utf-8")
-        os.replace(ver_tmp, ver_dst)
-        return policy
+            # Clear the chain on reset/maintenance. A reader that missed the window
+            # can always open the complete, version-matched snapshot instead.
+            history = []
+            if last is not None and not rebuild:
+                delta = _policy_delta(last, policy)
+                if delta:
+                    history = [*self._deltas[-11:], delta]
+                    while sum(map(len, history)) > MAX_DELTA_BYTES:
+                        history.pop(0)
+
+            snapshot = "-- Generated by RimeFlow\nreturn " + to_lua_value(policy) + "\n"
+            # Publish the marker last. On a sharing violation the previous marker
+            # remains authoritative, and a retry must repair even a reverted edit.
+            self._published = None
+            self._replace("policy_cache.lua", snapshot.encode("utf-8"))
+            self._replace("policy_changes.dat", b"".join(history))
+            self._replace("policy_version.txt", str(policy["version"]).encode("ascii"))
+            self._deltas = history
+            self._published = policy
+            return policy
+
+    def _replace(self, name: str, payload: bytes) -> None:
+        tmp = self.data_dir / (name + ".tmp")
+        tmp.write_bytes(payload)
+        os.replace(tmp, self.data_dir / name)
+        warm_file(self.data_dir / name)
 
     def export_slim_rime_dict(self, target_dir: Path | None = None) -> dict[str, Any]:
         """
@@ -481,149 +540,83 @@ class PolicyCompiler:
             "slim_dict": str(slim_path),
         }
 
-    def ingest_event(self, event: dict[str, Any]) -> bool:
-        etype = str(event.get("type", ""))
-        if not etype:
-            return False
-        self.storage.log_raw_event(etype, event)
-        dirty = False
-
+    def confirm_choices(self) -> bool:
+        """Confirm the active draft before an explicit boundary clears its spans."""
         snap = self.tracker.snapshot()
+        if not snap["learnable"] or not self.tracker.choices:
+            return False
+        return feedback.finalize(self.storage, self.tracker.choices, snap["text"],
+            lambda pair: self.ingest_event({"type":"correction_pair",**pair},defer_export=True))
 
-        if etype == "auto_commit":
-            word = str(event.get("committed", ""))
-            code = str(event.get("full_code") or event.get("trigger_code") or event.get("code", ""))
-            self.storage.record_auto_commit(
-                event_id=str(event.get("event_id") or f"ev_{int(time.time()*1000)}"),
-                level=str(event.get("level", "L4")),
-                trigger_code=str(event.get("trigger_code") or code),
-                full_code=code,
-                committed=word,
-                candidates=list(event.get("candidates") or []),
-                context_before=str(event.get("context_before") or snap["last_word"]),
-                sentence_before=snap["text"],
-                scene=snap["scene"],
-                reason=str(event.get("reason", "")),
-                confidence=float(event.get("confidence", 0.95)),
-            )
-            self.tracker.append_word(word, code=code)
-            dirty = True
-
-        elif etype == "implicit_positive":
-            ev_id = str(event.get("event_id", ""))
-            if ev_id:
-                self.storage.apply_verdict(ev_id, "approved", "implicit")
-                dirty = True
-
-        elif etype == "explicit_undo_replace":
-            ev_id = str(event.get("event_id", ""))
-            wrong = str(event.get("wrong_text", ""))
-            right = str(event.get("right_text", ""))
-            code = str(event.get("full_code", ""))
-            rank = int(event.get("picked_rank", 2))
-            if ev_id:
-                self.storage.apply_verdict(ev_id, "rejected", "hotkey_u" if rank == 2 else "hotkey_i", right)
-            if wrong and right:
-                self.tracker.replace_last_word(wrong, right)
-            dirty = True
-
-        elif etype == "explicit_undo_normal4":
-            ev_id = str(event.get("event_id", ""))
-            wrong = str(event.get("wrong_text", ""))
-            ctx = str(event.get("context_before", ""))
-            if ev_id:
-                self.storage.apply_verdict(ev_id, "rejected", "hotkey_v")
-            if wrong:
-                self.tracker.on_backspace(len(wrong))
-                if ctx:
-                    self.graph.penalize_edge(ctx, wrong, "seq", penalty=0.8)
-            dirty = True
-
-        elif etype in ("editorial_backspace", "implicit_backspace"):
-            # Ordinary Backspace = user rephrasing / editorial deletion -> ZERO penalty to rules or graph!
-            ev_id = str(event.get("event_id", ""))
-            if ev_id:
-                self.storage.mark_auto_commit_edited(ev_id, "backspace")
-            self.tracker.on_backspace(1)
-
-        elif etype == "sentence_boundary":
+    def ingest_event(self, event: dict[str, Any], *, defer_export: bool = False) -> bool:
+        """Persist only observations from this focus, using the state before the decision."""
+        etype = str(event.get("type", ""))
+        snap = self.tracker.snapshot()
+        if not etype or event.get("scope", snap["scope"]) != snap["scope"]:
+            return False
+        if event.get("sensitive") or etype == "position_unknown":
+            self.tracker.invalidate_position()
+            return False
+        if etype == "sentence_boundary":
             ch = str(event.get("char", "\n"))
+            changed = ch in SENTENCE_END_CHARS and self.confirm_choices()
             self.tracker.append_punct(ch)
-
-        elif etype == "raw_backspace":
-            self.tracker.on_backspace(int(event.get("count", 1)))
-
-        elif etype == "single_push_undo":
-            p3 = str(event.get("prefix3", "")).strip().lower()
-            c2 = str(event.get("code2", "")).strip().lower()
-            w = str(event.get("word", "")).strip()
-            if len(p3) == 3:
-                self.storage.record_single_push_exemption(p3, "undo_learned")
-                dirty = True
-            if len(c2) == 2 and w:
-                self.storage.penalize_accidental_word_stat(c2, w)
-                dirty = True
-
-        elif etype == "correction_pair":
-            wc = str(event.get("wrong_code", "")).strip().lower()
-            rc = str(event.get("right_code", "")).strip().lower()
-            ww = str(event.get("wrong_word", "")).strip()
-            rw = str(event.get("right_word", "")).strip()
-            ev_id = str(event.get("event_id", ""))
-            # 1) Same-code homophone mismatch after auto-commit
-            if ev_id and wc and wc == rc and ww and rw and ww != rw:
-                self.storage.apply_verdict(ev_id, "rejected", "same_code_reselect", rw)
-                dirty = True
-            # 2) Single-char push collision: user deleted pushed 2-key char & retyped 4-key word starting with it!
-            elif len(wc) == 2 and len(rc) == 4 and rc.startswith(wc) and len(rw) == 2:
+            if changed and not defer_export:
+                self.export_lua()
+            return changed
+        if etype in {"editorial_backspace", "implicit_backspace", "raw_backspace"}:
+            self.tracker.on_backspace(max(1, min(256, int(event.get("count", 1)))))
+            return False
+        if not snap["learnable"]:
+            return False
+        dirty = False
+        if etype == "correction_pair":
+            wc, rc = (str(event.get(k, "")).strip().lower() for k in ("wrong_code", "right_code"))
+            ww, rw = (str(event.get(k, "")).strip() for k in ("wrong_word", "right_word"))
+            if len(wc) == 2 and len(rc) == 4 and rc.startswith(wc) and len(rw) == 2:
                 self.storage.record_single_push_exemption(rc[:3], "retype_learned")
                 dirty = True
-            # 3) Pseudo-word split: user deleted accidental 4-key word (e.g. zoyi=座椅) & retyped 2-key single char (zo=做)!
             elif len(wc) == 4 and len(rc) == 2 and wc.startswith(rc) and len(rw) == 1:
                 self.storage.record_pseudo_split(wc, rw, "retype_learned")
                 self.storage.penalize_accidental_word_stat(wc, ww)
                 dirty = True
-            # 4) 4-key double-pinyin typo correction (1-key slip or adjacent transposition)
-            elif len(wc) == 4 and len(rc) == 4 and wc != rc and rw and sum(a != b for a, b in zip(wc, rc)) <= 2:
-                self.storage.upsert_typo(wc, rc, rw, confidence=0.86, auto_commit=False, source="learned")
+            elif is_slip(wc, rc) and 2 * len(rw) == len(rc):
+                self.storage.upsert_typo(wc, rc, rw, confidence=0.86, source="learned")
                 self.storage.learn_key_confusions_from_pair(wc, rc)
                 dirty = True
-
-        elif etype == "semantic_typo_pick":
-            wc = str(event.get("wrong_code", "")).strip().lower()
-            rc = str(event.get("correct_code", "")).strip().lower()
+        elif etype in {"auto_push", "manual_select", "manual_commit", "semantic_typo_pick"}:
             word = str(event.get("committed", "")).strip()
-            ctx_before = str(event.get("context_before") or snap["last_word"])
-            if len(wc) == 4 and len(rc) == 4 and wc != rc and word:
-                self.storage.upsert_typo(wc, rc, word, confidence=0.88, auto_commit=False, source="semantic_typo")
-                self.storage.learn_key_confusions_from_pair(wc, rc)
-                self.storage.record_normal_commit(
-                    code=rc,
-                    word=word,
-                    selected_index=1,
-                    was_push=False,
-                    no_num=True,
-                    context_before=ctx_before,
-                )
-                self.tracker.append_word(word, code=rc)
-                dirty = True
-
-        elif etype in ("auto_push", "manual_select", "manual_commit"):
-            word = str(event.get("committed", ""))
-            code = str(event.get("code", ""))
-            ctx_before = str(event.get("context_before") or snap["last_word"])
-            self.storage.record_normal_commit(
-                code=code,
-                word=word,
-                selected_index=int(event.get("selected_index", 0)),
-                was_push=(etype == "auto_push"),
-                no_num=(etype == "manual_select"),
-                context_before=ctx_before,
-            )
-            if word:
-                self.tracker.append_word(word, code=code)
-            dirty = True
-
-        if dirty:
+            raw = str(event.get("code") or event.get("wrong_code") or "").lower()
+            if not word or not raw:
+                return False
+            rank = event.get("selected_index", -1)
+            if type(rank) is not int or rank < 0:
+                rank = -1
+            logged = dict(event, context_before=snap["last_word"], context_window=snap["prompt_context"],
+                          selected_index=rank, raw_code=raw, scene=snap["scene"])
+            self.storage.log_raw_event(etype, logged)
+            if event.get("choice_id"):
+                # V2.1 observations stay provisional until an actual boundary.
+                # Legacy replays that have no decision identifier remain readable.
+                feedback.observe(self.tracker.choices, snap, logged)
+                self.tracker.append_word(word, code=raw)
+                return False
+            code = raw
+            if etype == "semantic_typo_pick":
+                code = str(event.get("correct_code", "")).lower()
+                if is_slip(raw, code) and 2 * len(word) == len(code):
+                    self.storage.upsert_typo(raw, code, word, confidence=0.88, source="semantic_typo")
+                    self.storage.learn_key_confusions_from_pair(raw, code)
+                    dirty = True
+                else:
+                    rank = -1
+            if len(code) == 2 * len(word) and not word.isascii():
+                code = canonical(code)
+            self.storage.record_normal_commit(code, word, selected_index=rank, was_push=etype=="auto_push",
+                                              no_num=logged.get("selected_key") in ("u","i"),
+                                              context_before=snap["last_word"], clause=snap["text"])
+            self.tracker.append_word(word, code=code)
+            dirty = dirty or (etype != "auto_push" and rank >= 0)
+        if dirty and not defer_export:
             self.export_lua()
         return dirty

@@ -1,59 +1,54 @@
-"""
-Interactive Sandbox for zrm-flow:
-- Strict 2-key = 1-char (L2), 4-key = 2-char (L4) rhythm
-- Connected directly to SentenceTracker + PersonalGraph + LocalAIPredictor
-- Supports simulated scene switch & mouse-click send so users can test full sentence segmentation & graph diffusion live
-"""
+"""Interactive double-pinyin simulator with an eight-key lookahead window.
 
+The application supplies a separate storage, predictor, tracker and compiler.
+The small demonstration dictionary exercises segmentation and selection, not
+the coverage or ranking of a native Weasel installation.
+"""
 from __future__ import annotations
 
+from collections import defaultdict
 import re
 import time
-from collections import defaultdict
 from typing import Any
 
+from core.conditional import CHAR_GAP, CHAR_LIMIT, MIN_GAP
 from core.context_tracker import SentenceTracker
+from core.keymap import canonical, is_slip, keyboard_tables
 from core.local_ai import LocalAIPredictor
 from core.policy import PolicyCompiler
 from core.storage import FlowStorage
 from core.zrm_codec import load_initial_chars, load_syllable_chars, pinyin_phrase_to_zrm
 
-QWERTY_ADJ: dict[str, str] = {
-    "q": "was", "w": "qeasd", "e": "wrsdf", "r": "etdfg", "t": "ryfgh",
-    "y": "tughj", "u": "yihjk", "i": "uojkl", "o": "ipkl", "p": "ol",
-    "a": "qwszx", "s": "qweadzxc", "d": "wersfxcv", "f": "ertdgcvb", "g": "rtyfhvbn",
-    "h": "tyugjbnm", "j": "yuihknm", "k": "uiojlm", "l": "iopk",
-    "z": "asx", "x": "zsdc", "c": "xdfv", "v": "cfgb", "b": "vghn", "n": "bhjm", "m": "njk",
-}
-
-ZRM_NASAL_FINAL: dict[str, str] = {
-    "f": "g", "g": "f",
-    "j": "h", "h": "j",
-    "b": "y", "y": "bs", "s": "y",
-    "m": "d", "r": "d", "d": "mr",
-}
+KEYS = keyboard_tables()
+PUNCT = {",": "，", ".": "。", "!": "！", "?": "？", ";": "；", ":": "："}
+WINDOW = 8
+PAGE = 3
 
 
-def _match_typo_4(typed: str, target: str, key_confusions: dict[str, int] | None) -> tuple[bool, float, str]:
-    if len(typed) != 4 or len(target) != 4 or typed == target:
+def _match_slip(typed: str, target: str, learned: dict | None) -> tuple[bool, float, str]:
+    if not is_slip(typed, target):
         return False, 0.0, ""
-    diffs = [i for i in range(4) if typed[i] != target[i]]
-    if len(diffs) == 1:
-        idx = diffs[0]
-        wc, rc = typed[idx], target[idx]
-        role = "initial" if (idx % 2 == 0) else "final"
-        if key_confusions and f"{role}:{wc}>{rc}" in key_confusions:
-            return True, 2.0, "personal_key"
-        if rc in QWERTY_ADJ.get(wc, ""):
-            return True, 1.0, "qwerty_adj"
-        if role == "final" and rc in ZRM_NASAL_FINAL.get(wc, ""):
-            return True, 0.95, "zrm_nasal"
-        return False, 0.0, ""
-    if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
-        i, j = diffs[0], diffs[1]
-        if typed[i] == target[j] and typed[j] == target[i]:
-            return True, 1.25, "transpose"
+    differences = [i for i, (a, b) in enumerate(zip(typed, target)) if a != b]
+    if len(differences) == 2:
+        return True, 1.25, "transpose"
+    i = differences[0]
+    a, b = typed[i], target[i]
+    role = "final" if i % 2 else "initial"
+    if (learned or {}).get(f"{role}:{a}>{b}"):
+        return True, 2.0, "personal_key"
+    distance = KEYS["neighbors"].get(a, {}).get(b)
+    if distance:
+        return True, 1 / distance, "qwerty_adj"
+    if role == "final" and KEYS["nasal"].get(typed[i-1:i+1], {}).get(target[i-1:i+1]):
+        return True, 0.95, "zrm_nasal"
     return False, 0.0, ""
+
+
+def _match_typo_4(typed: str, target: str, key_confusions: dict | None) -> tuple[bool, float, str]:
+    if len(typed) != 4:
+        return False, 0.0, ""
+    return _match_slip(typed, target, key_confusions)
+
 
 RAW_PHRASES: list[tuple[str, list[str]]] = [
     ("ni hao", ["你好", "拟好"]),
@@ -118,6 +113,7 @@ RAW_PHRASES: list[tuple[str, list[str]]] = [
     ("tai niu", ["太牛"]),
     ("zhen de", ["真的", "针的"]),
     ("shu ru", ["输入", "属入"]),
+    ("shu ru fa", ["输入法"]),
     ("shu ju", ["数据"]),
     ("cheng xu", ["程序"]),
     ("zen me", ["怎么"]),
@@ -130,6 +126,57 @@ RAW_PHRASES: list[tuple[str, list[str]]] = [
     ("mei ban fa", ["没办法"]),
     ("luan qi ba zao", ["乱七八糟"]),
     ("yi ta hu tu", ["一塌糊涂"]),
+    ("tong hua", ["通话", "童话", "同化"]),
+    ("shi jie", ["世界", "时节"]),
+    ("tong hua shi jie", ["童话世界", "同化世界"]),
+    ("tong hua shi jian", ["通话时间"]),
+    ("tong hong", ["通红"]),
+    ("zhe li", ["这里"]),
+    ("de tian du hou", ["得天独厚"]),
+    ("de ti", ["得体"]),
+    ("de que", ["的确"]),
+    ("zuo yi", ["座椅"]),
+    ("gao du", ["高度"]),
+    ("yi tao", ["一套"]),
+    ("le yi", ["乐意"]),
+    ("yi chuan", ["遗传", "一串", "一船"]),
+    ("yi chang", ["异常", "一场"]),
+    ("yi chan", ["遗产"]),
+    ("yi tiao", ["一条"]),
+    ("fa song", ["发送"]),
+    ("duan xin", ["短信"]),
+    ("ding xin", ["定心"]),
+    ("deng xin", ["灯芯"]),
+    ("xue xin", ["学信"]),
+    ("tong bu", ["同步"]),
+    ("tou su", ["投诉"]),
+    ("xue xiao", ["学校"]),
+    ("xie tiao", ["协调"]),
+    ("chu fa", ["出发"]),
+    ("du shu", ["读书"]),
+    ("hui yi", ["会议", "回忆"]),
+    ("nv er", ["女儿"]),
+    ("xin qing", ["心情"]),
+    ("xing qing", ["性情"]),
+    ("chun tian", ["春天"]),
+    ("chong tian", ["冲天"]),
+    ("an quan", ["安全"]),
+    ("qu nian", ["去年"]),
+    ("yi qi", ["一起"]),
+    ("he xin", ["核心"]),
+    ("wo lei", ["我累"]),
+    ("dong tian", ["冬天"]),
+    ("ni men", ["你们"]),
+    ("cheng du", ["成都"]),
+    ("shang bang", ["上榜"]),
+    ("quan li", ["权利", "权力"]),
+    ("gong si", ["公司","公示","公式"]),
+    ("shi yan", ["实验","试验","饰演","食盐","誓言","四眼"]),
+    ("zuo cai", ["做菜"]), ("shao xu", ["少许"]),
+    ("shu xue", ["数学"]), ("tui dao", ["推导"]), ("yong hu", ["用户"]),
+    ("jia zu", ["家族"]), ("tong nian", ["童年"]), ("mei hao", ["美好"]),
+    ("fan ying", ["反应","反映"]), ("shi pin", ["视频","食品"]),
+    ("guo min", ["过敏"]), ("zhao kai", ["召开"]), ("gong zuo", ["工作"]),
 ]
 
 
@@ -144,785 +191,417 @@ def _build_dict() -> dict[str, list[str]]:
 
 
 PHRASE_DICT = _build_dict()
+# Relative counts in the bundled fallback lexicon, where it has homophones.
+SAMPLE_WEIGHTS = {
+    "通话": 154220, "童话": 138260, "同化": 22530,
+    "时间": 504677, "事件": 500566, "实践": 500546,
+    "权利": 200000, "权力": 200000, "座椅": 175015, "桌椅": 41615,
+    "遗传": 143645, "一串": 58660,
+}
 
 
 class FlowSandbox:
     def __init__(
-        self,
-        storage: FlowStorage,
-        policy: PolicyCompiler,
-        local_ai: LocalAIPredictor,
-        tracker: SentenceTracker,
+        self, storage: FlowStorage, policy: PolicyCompiler, local_ai: LocalAIPredictor,
+        tracker: SentenceTracker, *, isolated: bool = True,
     ) -> None:
         self.storage = storage
         self.policy = policy
         self.local_ai = local_ai
         self.tracker = tracker
+        self.isolated = isolated
+        self.ranker = None
+        self.request = ""
         self.reset()
 
     def reset(self) -> dict[str, Any]:
         self.committed_text = ""
-        self.composing = ""
-        self.page = 0
-        self.last_auto_commit: dict[str, Any] | None = None
-        self.normal_4key_lock = False
-        self.pending_correction: dict[str, Any] | None = None
+        self.pending_keys = ""
         self.last_action = "就绪"
-        self.tracker.flush_to_staging("reset")
-        self._seq = 0
+        self._edit("")
+        self.tracker.reset_all()
+        if self.ranker:
+            self.ranker.context(self.tracker.snapshot()["scope"],"",reset=True)
+        self.request = ""
+        self.local_ai.clear_predictions(scope=self.tracker.snapshot()["scope"])
         return self.snapshot()
 
-    def mouse_send(self) -> dict[str, Any]:
-        staged = self.tracker.flush_to_staging("mouse_click")
-        self.composing = ""
-        self.normal_4key_lock = False
-        self.last_auto_commit = None
-        if staged:
-            self.committed_text += "  [已发送]\n"
-            self.last_action = f"已加入待整理列表：「{staged['text']}」"
-            self._trigger_live_predict()
-        else:
-            self.last_action = "当前句为空"
-        return self.snapshot()
-
-    def _next_id(self) -> str:
-        self._seq += 1
-        return f"sb_{int(time.time()*1000)}_{self._seq}"
-
-    def _lookup(self, code: str, pol: dict[str, Any]) -> list[dict[str, Any]]:
-        cands: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        cfg = pol.get("settings", {})
-
-        dt = (pol.get("domain_terms") or {}).get(code)
-        if dt and dt.get("word"):
-            cands.append({"text": dt["word"], "comment": "专业", "type": "domain", "full_match": True})
-            seen.add(dt["word"])
-
-        tp = (pol.get("typo_map") or {}).get(code)
-        if tp and tp.get("word") and tp.get("auto_commit") and tp["word"] not in seen:
-            cands.append({"text": tp["word"], "comment": "纠错", "type": "ai_typo", "full_match": True})
-            seen.add(tp["word"])
-
-        for w in PHRASE_DICT.get(code, []):
-            if w not in seen:
-                cands.append({"text": w, "comment": "", "type": "dict", "full_match": True})
-                seen.add(w)
-
-        syl = load_syllable_chars()
-        if len(code) == 1:
-            for ch in load_initial_chars().get(code, []):
-                if ch not in seen:
-                    cands.append({"text": ch, "comment": "", "type": "dict", "full_match": True})
-                    seen.add(ch)
-        elif len(code) == 2:
-            for ch in syl.get(code, []):
-                if ch not in seen:
-                    cands.append({"text": ch, "comment": "", "type": "dict", "full_match": True})
-                    seen.add(ch)
-        elif len(code) == 4:
-            c1s, c2s = syl.get(code[:2], []), syl.get(code[2:], [])
-            if c1s and c2s:
-                comp = c1s[0] + c2s[0]
-                if comp not in seen:
-                    cands.append({"text": comp, "comment": "组词", "type": "composed", "full_match": True})
-                    seen.add(comp)
-            for ch in c1s[:3]:
-                if ch not in seen:
-                    cands.append({"text": ch, "comment": "单字", "type": "partial", "full_match": False})
-                    seen.add(ch)
-
-        if not self.normal_4key_lock:
-            target, badge = None, ""
-            live = self.local_ai.get_current() if cfg.get("local_ai_enabled", True) else None
-            if live and len(code) == 4 and code in (live.get("l4_by_code") or {}):
-                lp = live["l4_by_code"][code]
-                target = lp.get("word")
-                badge = f"图谱/AI {int(lp.get('confidence', 0)*100)}%"
-                if target and target not in seen:
-                    cands.insert(0, {"text": target, "comment": badge, "type": "l4_live", "full_match": True})
-                    return cands
-            elif code in (pol.get("pin_words") or {}):
-                target, badge = pol["pin_words"][code], "记忆"
-            elif code in (pol.get("l4_whitelist") or {}) and pol["l4_whitelist"][code].get("word"):
-                target, badge = pol["l4_whitelist"][code]["word"], "直出"
-            elif code in (pol.get("word_stats") or {}) and pol["word_stats"][code].get("confidence", 0) >= 0.78:
-                target, badge = pol["word_stats"][code]["word"], "习惯"
-
-            if target:
-                for idx, it in enumerate(cands):
-                    if it["text"] == target:
-                        p = cands.pop(idx)
-                        if cfg.get("show_ai_badge", True) and not p["comment"]:
-                            p["comment"] = badge
-                        cands.insert(0, p)
-                        break
-
-            # Semantic double-pinyin typo candidate right below candidate #1 (position #2 = u key, never steals #1!)
-            if len(code) == 4 and cfg.get("semantic_typo_enabled", True):
-                sem = self._find_semantic_typo(code, pol, live)
-                if sem:
-                    sw, scode, from_live, is_pk = sem
-                    if cands and cands[0]["text"] != sw:
-                        first_is_full_2char = (len(cands[0]["text"]) == 2 and cands[0]["full_match"] and cands[0]["type"] in ("dict", "domain", "l4_live"))
-                        first_ws = (pol.get("word_stats") or {}).get(code)
-                        first_familiar = bool(
-                            (isinstance(first_ws, dict) and first_ws.get("word") == cands[0]["text"] and int(first_ws.get("commits", 0)) >= 2)
-                            or ((pol.get("l4_whitelist") or {}).get(code, {}).get("word") == cands[0]["text"])
-                            or ((pol.get("domain_terms") or {}).get(code, {}).get("word") == cands[0]["text"])
-                        )
-                        if from_live or is_pk or (not first_is_full_2char) or (not first_familiar):
-                            cands = [c for c in cands if c["text"] != sw]
-                            cands.insert(
-                                1,
-                                {
-                                    "text": sw,
-                                    "comment": "纠" if cfg.get("show_ai_badge", True) else "",
-                                    "type": "semantic_typo",
-                                    "correct_code": scode,
-                                    "full_match": True,
-                                },
-                            )
-
-        return cands
-
-    def _find_semantic_typo(
-        self, code: str, pol: dict[str, Any], live: dict[str, Any] | None
-    ) -> tuple[str, str, bool, bool] | None:
-        if len(code) != 4:
-            return None
-        tp = (pol.get("typo_map") or {}).get(code)
-        if tp and tp.get("word") and not tp.get("auto_commit"):
-            return str(tp["word"]), str(tp.get("correct_code") or ""), True, True
-
-        kc = pol.get("key_confusions") or {}
-        best: tuple[float, str, str, bool, bool] | None = None
-
-        def consider(tcode: str, word: str, conf: float, base_mult: float, from_live: bool) -> None:
-            nonlocal best
-            if not word or len(word) != 2:
+    def _edit(self, raw: str) -> None:
+        self.composing = raw[:WINDOW]
+        self.pending_keys = raw[WINDOW:]
+        self.page = 0
+        # A result arriving after rendering may not move a visible candidate.
+        self._visible = None
+        self.presentation = {}
+        if self.ranker and len(raw) in (1,3,5,7):
+            st = self.tracker.snapshot()
+            if len(raw) == 1 and not st["words"]:
+                self.request = ""
                 return
-            ok, dmult, kind = _match_typo_4(code, tcode, kc)
-            if not ok:
-                return
-            sc = conf * dmult * base_mult
-            if best is None or sc > best[0]:
-                best = (sc, word, tcode, from_live, kind == "personal_key")
-
-        if live:
-            for tcode, info in (live.get("l4_by_code") or {}).items():
-                if isinstance(info, dict) and float(info.get("confidence", 0)) >= 0.55:
-                    consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.78)), 1.4, True)
-        for src_map, mult in ((pol.get("l4_whitelist") or {}, 0.95), (pol.get("domain_terms") or {}, 0.95)):
-            for tcode, info in src_map.items():
-                if isinstance(info, dict):
-                    consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.90)), mult, False)
-        for tcode, info in (pol.get("word_stats") or {}).items():
-            if isinstance(info, dict) and int(info.get("commits", 0)) >= 2 and float(info.get("confidence", 0)) >= 0.65:
-                consider(tcode, str(info.get("word", "")), float(info.get("confidence", 0.80)), 0.90, False)
-
-        return (best[1], best[2], best[3], best[4]) if best else None
-
-    def _eval_l2_single(self, code: str, pol: dict[str, Any]) -> tuple[bool, str, float, str]:
-        """Strict 2-key -> 1-char single character auto-commit ONLY."""
-        cfg = pol.get("settings", {})
-        if len(code) != 2 or not cfg.get("l2_auto_commit", True) or self.normal_4key_lock:
-            return False, "", 0.0, ""
-        bl = pol.get("blacklist") or {}
-        if code in bl:
-            return False, "", 0.0, ""
-        prev = self.tracker.snapshot()["last_word"]
-        if prev:
-            r = (pol.get("l2_rules") or {}).get(f"{prev}|{code}")
-            if r and len(r.get("word", "")) == 1:
-                return True, "l2_single", float(r.get("confidence", 0.95)), r["word"]
-        if cfg.get("local_ai_enabled", True) and cfg.get("local_predict_l2", True):
-            lp = (self.local_ai.get_current().get("l2_by_code") or {}).get(code)
-            if lp and lp.get("auto_commit") and len(lp.get("word", "")) == 1:
-                if float(lp.get("confidence", 0)) >= float(cfg.get("auto_commit_threshold", 0.90)):
-                    return True, "l2_live", float(lp["confidence"]), lp["word"]
-        return False, "", 0.0, ""
-
-    def _eval_l4(self, code: str, cands: list[dict[str, Any]], pol: dict[str, Any]) -> tuple[bool, str, float]:
-        """Strict 4-key -> 2-char word auto-commit ONLY."""
-        cfg = pol.get("settings", {})
-        th = float(cfg.get("auto_commit_threshold", 0.90))
-        if len(code) != 4 or not cfg.get("l4_auto_commit", True) or self.normal_4key_lock:
-            return False, "", 0.0
-        if code in (pol.get("blacklist") or {}) or not cands:
-            return False, "", 0.0
-        c0 = cands[0]
-        if len(c0["text"]) != 2:
-            return False, "", 0.0
-        if c0["type"] == "ai_typo":
-            tp = (pol.get("typo_map") or {}).get(code, {})
-            if cfg.get("auto_commit_typo", False) and tp.get("auto_commit") and tp.get("confidence", 0) >= th:
-                return True, "l4_typo", float(tp["confidence"])
-            return False, "", 0.0
-        if not c0["full_match"]:
-            return False, "", 0.0
-        wl = (pol.get("l4_whitelist") or {}).get(code)
-        if wl and (not wl.get("word") or wl["word"] == c0["text"]):
-            return True, "l4_whitelist", float(wl.get("confidence", 0.98))
-        if cfg.get("local_ai_enabled", True) and cfg.get("local_predict_l4", True):
-            lp = (self.local_ai.get_current().get("l4_by_code") or {}).get(code)
-            if lp and lp.get("auto_commit") and lp.get("word") == c0["text"] and lp.get("confidence", 0) >= th:
-                return True, "l4_graph_ai", float(lp["confidence"])
-        if cfg.get("l4_unique_auto_commit", True) and c0["type"] == "dict":
-            dict_full = [c for c in cands if c["full_match"] and c["type"] == "dict"]
-            if len(dict_full) == 1:
-                return True, "l4_unique", 0.96
-        ws = (pol.get("word_stats") or {}).get(code)
-        if ws and ws.get("auto_commit") and ws.get("word") == c0["text"] and ws.get("confidence", 0) >= th:
-            return True, "l4_habit", float(ws["confidence"])
-        return False, "", 0.0
-
-    def _eval_l68(self, code: str, cands: list[dict[str, Any]], pol: dict[str, Any]) -> tuple[bool, str, str, float]:
-        cfg = pol.get("settings", {})
-        if len(code) not in (6, 8) or not cfg.get("l68_auto_commit", True) or self.normal_4key_lock:
-            return False, "", "", 0.0
-        if code in (pol.get("blacklist") or {}) or not cands:
-            return False, "", "", 0.0
-        expected_chars = 3 if len(code) == 6 else 4
-        lvl = "L6" if len(code) == 6 else "L8"
-        c0 = cands[0]
-        if not c0["full_match"] or len(c0["text"]) != expected_chars:
-            return False, "", "", 0.0
-        rule = (pol.get("l68_rules") or {}).get(code)
-        if rule and (not rule.get("word") or rule["word"] == c0["text"]):
-            return True, lvl, "l68_rule", float(rule.get("confidence", 0.96))
-        if c0["type"] == "dict" and len([c for c in cands if c["full_match"] and c["type"] == "dict"]) == 1:
-            return True, lvl, "l68_unique", 0.96
-        return False, "", "", 0.0
-
-    def _confirm_positive(self) -> None:
-        if self.last_auto_commit and not self.last_auto_commit.get("verified"):
-            self.last_auto_commit["verified"] = True
-            self.policy.ingest_event(
-                {
-                    "type": "implicit_positive",
-                    "event_id": self.last_auto_commit["event_id"],
-                    "level": self.last_auto_commit["level"],
-                    "trigger_code": self.last_auto_commit["trigger_code"],
-                    "full_code": self.last_auto_commit["full_code"],
-                    "committed": self.last_auto_commit["committed"],
-                    "context_before": self.last_auto_commit["context_before"],
-                }
-            )
-        self.last_auto_commit = None
+            prefix = canonical(raw)
+            words = [] if len(raw) == 1 else [
+                w for c,ws in PHRASE_DICT.items() if len(c)==len(raw)+1 and c.startswith(prefix) for w in ws]
+            self.request = self.ranker.preview(st["scope"], prefix, words)
 
     def _trigger_live_predict(self) -> None:
         st = self.tracker.snapshot()
+        if self.ranker:
+            settings = self.storage.get_settings()
+            self.ranker.context(st["scope"], st["prompt_context"],
+                                allow_chars=settings["local_predict_l2"], allow_words=settings["local_predict_l4"])
+            self.request=""
         if st["words"] or st.get("prev_words"):
-            self.local_ai.trigger(
-                st.get("prompt_context") or st["text"],
-                st["words"],
-                scene=st["scene"],
-                prev_words=st.get("prev_words") or [],
-            )
+            self.local_ai.trigger(st.get("prompt_context") or st["text"], st["words"],
+                                  scene=st.get("scene", "general"), prev_words=st.get("prev_words") or [],
+                                  scope=st["scope"])
+        else:
+            self.local_ai.clear_predictions(scope=st["scope"])
+
+    def mouse_send(self) -> dict[str, Any]:
+        if self.composing:
+            self.last_action = "请先确认当前编码"
+            return self.snapshot()
+        self.policy.confirm_choices()
+        staged = self.tracker.flush_to_staging("mouse_click")
+        if staged:
+            self.committed_text += "\n"
+            self.last_action = "模拟发送完成"
+            self._trigger_live_predict()
+        else:
+            self.last_action = "没有已确认的内容"
+        return self.snapshot()
+
+    def _words(self, code: str, pol: dict) -> list[str]:
+        if not code:
+            return []
+        if len(code) == 1:
+            if code in "uiv":
+                return []
+            words = list(load_initial_chars().get(code, []))
+        elif len(code) == 2:
+            words = list(load_syllable_chars().get(code, []))
+        else:
+            words = list(PHRASE_DICT.get(code, []))
+        if not pol.get("settings", {}).get("enabled", True):
+            return words
+        for name in ("domain_terms", "l4_whitelist", "l68_rules"):
+            word = (pol.get(name, {}).get(code) or {}).get("word", "")
+            if word and len(code) == 2*len(word) and word not in words:
+                words.append(word)
+        return words
+
+    def _compose(self, code: str, pol: dict) -> tuple[str, int] | None:
+        # Compare exact words and sequences over the same number of original keys.
+        # When two paths tie, prefer the longer last word, e.g. 做 + 一个.
+        paths = {0: (0, 0, "", 0)}
+        for end in range(2, len(code)+1, 2):
+            for start in range(0, end, 2):
+                if start not in paths:
+                    continue
+                words = self._words(code[start:end], pol)
+                if not words:
+                    continue
+                score, _, text, first = paths[start]
+                width = end-start
+                choice = (score+width*width, width, text+words[0], first or width)
+                if end not in paths or choice[:2] > paths[end][:2]:
+                    paths[end] = choice
+        return paths[len(code)][2:] if len(code) in paths else None
+
+    def _corrections(self, code: str, pol: dict, live: dict) -> list[tuple[str, str]]:
+        if len(code) not in (4, 6, 8):
+            return []
+        scores = {}
+        def consider(target, text, weight):
+            if len(target) != len(code) or len(text)*2 != len(code) or target in pol.get("blacklist", {}):
+                return
+            ok, factor, _ = _match_slip(code, target, pol.get("key_confusions"))
+            if ok:
+                pair = (text, target)
+                scores[pair] = max(scores.get(pair, 0), weight * factor)
+
+        picked = pol.get("typo_map", {}).get(code)
+        if picked:
+            for entry in picked.get("candidates", [picked]):
+                target = entry.get("correct_code", "")
+                word = entry.get("word", "")
+                if (is_slip(code, target) and len(word)*2 == len(code)
+                        and target not in pol.get("blacklist", {})):
+                    scores[word, target] = 10.0 + entry.get("occurrences", 0)
+        original = bool(PHRASE_DICT.get(code))
+        if not original:
+            for target, words in PHRASE_DICT.items():
+                consider(target, words[0], 0.5)
+        tables = ("word_stats",) if original else ("l4_whitelist", "l68_rules", "domain_terms", "word_stats")
+        for name in tables:
+            for target, item in pol.get(name, {}).items():
+                if name == "word_stats" and item.get("commits", 0) < 2:
+                    continue
+                if original and not (len(code)==len(target) and target[:-2]==code[:-2]
+                        and KEYS["nasal"].get(code[-2:], {}).get(target[-2:])):
+                    continue
+                consider(target, item.get("word", ""), float(item.get("confidence", 0.8)))
+        for target, item in live.get("l4_by_code", {}).items():
+            if item.get("promote", True) and item.get("confidence", 0) >= 0.55:
+                consider(target, item.get("word", ""), item["confidence"]*1.4)
+        return sorted(scores, key=lambda pair: -scores[pair])
+
+    def _lookup(self, raw: str, pol: dict) -> list[dict[str, Any]]:
+        if not raw:
+            return []
+        code = canonical(raw)
+        settings = pol.get("settings", {})
+        enabled = settings.get("enabled", True) and code not in pol.get("blacklist", {})
+        # Disabling the external model still leaves the local graph available.
+        live = self.local_ai.get_current() if enabled else {}
+        words = self._words(code, pol)
+        limit = CHAR_LIMIT if len(code) == 2 else 6
+        self.presentation = dict(raw=raw, native=words[:limit], reason="native")
+        candidates = []
+        seen = set()
+
+        def add(text, width, kind="dict", label="", target=""):
+            if text and (text, width) not in seen:
+                candidates.append({"text": text, "consumed": width, "type": kind,
+                                   "full_match": width == len(code), "comment": label, "correct_code": target})
+                seen.add((text, width))
+
+        if enabled:
+            english = pol.get("english_habits", {}).get(raw, {})
+            add(english.get("word"), len(raw), "english")
+            previous = self.tracker.snapshot().get("last_word", "")
+            prediction = live.get("l2_by_code" if len(code) == 2 else "l4_by_code", {}).get(code, {})
+            predicted = prediction.get("word") if prediction.get("promote", True) else None
+            context = (pol.get("l2_rules", {}).get(f"{previous}|{code}")
+                       or pol.get("l68_rules", {}).get(code, {}))
+            fixed = context.get("word") if context.get("source") in ("user", "user_locked") else None
+            history = pol.get("word_stats", {}).get(code, {})
+            preferred = history.get("commits", 0) >= 2 and history.get("confidence", 0) >= 0.80
+            target = (pol.get("pin_words", {}).get(code) or fixed or predicted or
+                      context.get("word") or pol.get("domain_terms", {}).get(code, {}).get("word") or
+                      pol.get("l4_whitelist", {}).get(code, {}).get("word"))
+            from_history = not target and preferred
+            if from_history:
+                target = history.get("word")
+            if target:
+                self.presentation["reason"] = "priority"
+            single = len(code) == 2
+            scoring = settings.get("local_predict_l2" if single else "local_predict_l4", True)
+            if (self.ranker and self.request and scoring and len(words)>1 and len(code) in (2,4,6,8)
+                    and (not target or (from_history and len(code)<=4))):
+                scores = self.ranker.preview_result(self.tracker.snapshot()["scope"], self.request, code)
+                if all(w in scores for w in words[:3]) and (not target or target in scores):
+                    best = sorted((w for w in words[:limit] if w in scores), key=scores.get, reverse=True)
+                    gap = scores[best[0]] - scores[best[1]]
+                    if target and best[0] != target:
+                        gap = min(gap, scores[best[0]] - scores[target])
+                    self.presentation.update(scores=scores, gap=gap, reason="priority" if target else "close",
+                                             model=self.ranker.model)
+                    threshold = (CHAR_GAP if single else MIN_GAP) * (2 if target or best[0] not in words[:3] else 1)
+                    if gap >= threshold and best[0] != target:
+                        self.presentation["reason"] = "context_over_history" if target else "whole_word"
+                        target = best[0]
+                        self.last_action = "本地单字预测" if single else "本地整词预测"
+            if target in words:
+                words.remove(target)
+                words.insert(0, target)
+        if len(code) == 1 or len(code) % 2 == 0:
+            for word in words:
+                add(word, len(code))
+        if not words and len(code) >= 4 and len(code) % 2 == 0:
+            composed = self._compose(code, pol)
+            if composed:
+                add(composed[0], len(code), "composed", "组词")
+        if enabled and settings.get("semantic_typo_enabled", True):
+            suggestions = self._corrections(code, pol, live)
+            limit = 1 if candidates else 3
+            for text, correct in suggestions[:limit]:
+                before = len(candidates)
+                add(text, len(code), "semantic_typo", "纠", correct)
+                if len(candidates) > before and limit == 1:
+                    candidates.insert(1, candidates.pop())
+        # Partial items explicitly describe the prefix they consume.
+        for width in range((len(code)-1)//2*2, 1, -2):
+            for word in self._words(code[:width], pol)[:3]:
+                add(word, width, "partial", "前段")
+        if candidates:
+            self.presentation["first"]=candidates[0]["text"]
+        return candidates
+
+    def _menu(self, pol: dict) -> list[dict]:
+        if self._visible is None:
+            self._visible = self._lookup(self.composing, pol)
+        return self._visible
+
+    @staticmethod
+    def _extends(code: str, pol: dict) -> bool:
+        # A single transpose can cross a 4/5 boundary. Preserve it while the
+        # rest of a longer word is still being typed.
+        for table in (PHRASE_DICT, pol.get("l68_rules", {}), pol.get("domain_terms", {})):
+            for target in table:
+                if len(target) < len(code):
+                    continue
+                part = target[:len(code)]
+                if part == code:
+                    return True
+                diff = [i for i, (a,b) in enumerate(zip(code, part)) if a != b]
+                if len(diff) == 2 and diff[1] == diff[0]+1 and code[diff[0]:diff[1]+1] == part[diff[0]:diff[1]+1][::-1]:
+                    return True
+        return False
+
+    def _push(self, key: str, pol: dict, menu: list[dict]) -> tuple[int, str] | None:
+        cfg = pol.get("settings", {})
+        raw = self.composing
+        if not cfg.get("enabled", True) or not cfg.get("auto_push_5th_key", True):
+            return None
+        if (len(raw) < 2 or len(raw) % 2 or
+                any(word.startswith(raw+key) for word in pol.get("english_habits", {}))):
+            return None
+        code = canonical(raw)
+        extended = canonical(raw+key)
+        if code in pol.get("blacklist", {}) or (len(raw) < WINDOW and self._extends(extended, pol)):
+            return None
+        idx = self.page * PAGE
+        head = menu[idx] if idx < len(menu) else None
+        if not head or not head["full_match"] or head["type"] in ("semantic_typo", "english"):
+            return None
+        if len(raw) == 2:
+            sp = pol.get("single_push_map", {}).get(code)
+            if (not cfg.get("single_push_enabled", True) or not sp or sp["word"] != head["text"]
+                    or pol.get("single_push_exemptions", {}).get(extended)):
+                return None
+        elif len(raw) == 4:
+            if head["type"] == "composed" or self._extends(extended[2:], pol):
+                return None
+            if cfg.get("pseudo_split_enabled", True) and code in pol.get("pseudo_split_map", {}):
+                return None
+            # Keep near-ties open until the next syllable resolves the boundary.
+            weights = sorted((SAMPLE_WEIGHTS.get(w, 0) for w in PHRASE_DICT.get(code, ())), reverse=True)
+            if (len(weights) > 1 and weights[0] and weights[1] >= 0.75 * weights[0]
+                    and code not in pol.get("pin_words", {})):
+                return None
+        elif len(raw) == 6 and head["type"] == "composed":
+            # The sixth letter completes a syllable. Wait for the seventh
+            # before releasing a prefix of the still-visible first choice.
+            result = self._compose(code, pol)
+            if self.page or not result or result[0] != head["text"]:
+                return None
+            if result[1] == 2 and cfg.get("single_push_enabled", True) and self._words(code[2:], pol):
+                return 2, result[0][0]
+            if result[1] == 4 and self._words(code[:4], pol):
+                return 4, result[0][:2]
+            return None
+        return len(raw), head["text"]
+
+    def _commit(self, text: str, width: int, menu: list[dict], key: str, push=False, idx=None) -> None:
+        raw = self.composing[:width]
+        if idx is None:
+            idx = next((i for i,c in enumerate(menu) if c["text"] == text and c["consumed"] == width), -1)
+        selected = menu[idx] if idx >= 0 else {}
+        prev = self.tracker.snapshot()
+        kind = "auto_push" if push else "manual_select" if key in ("u","i") else "manual_commit"
+        event = dict(type=kind, code=raw, raw_code=raw, input_before=self.composing, committed=text,
+                     selected_index=idx, selected_key=key, candidates=[c["text"] for c in menu[:(self.page+1)*PAGE]],
+                     choice_id=str(time.monotonic_ns()), page_size=PAGE, presentation=self.presentation,
+                     context_before=prev["last_word"], context_window="".join(prev["words"][-6:]))
+        if selected.get("correct_code") and not push:
+            event.update(type="semantic_typo_pick", wrong_code=raw, correct_code=selected["correct_code"])
+        self.policy.ingest_event(event)
+        self.committed_text += text
+        self._trigger_live_predict()
+        self._edit(self.composing[width:]+self.pending_keys)
+        self.last_action = ("顶功" if push else "选词") + f"「{text}」"
+
+    def _backspace(self) -> None:
+        if self.pending_keys:
+            self.pending_keys = self.pending_keys[:-1]
+        elif self.composing:
+            self._edit(self.composing[:-1])
+        elif self.committed_text:
+            self.committed_text = self.committed_text[:-1]
+            self.policy.ingest_event({"type":"raw_backspace", "count":1})
+            self._trigger_live_predict()
+        self.last_action = "退格"
 
     def process_key(self, key: str) -> dict[str, Any]:
-        pol = self.policy.build_policy()
-        cfg = pol.get("settings", {})
-        page_size = 3
         k = "Space" if key == " " else key
-
         if k == "Escape":
-            self.composing = ""
-            self.page = 0
-            self.normal_4key_lock = False
-            return self.snapshot(pol)
-
-        # Empty composing
-        if self.composing == "":
-            if self.last_auto_commit:
-                elapsed = time.time() - self.last_auto_commit["ts"]
-                if elapsed <= float(cfg.get("undo_window_sec", 4.5)):
-                    if k == "v":
-                        old = self.last_auto_commit["committed"]
-                        trig = self.last_auto_commit["trigger_code"]
-                        lvl = self.last_auto_commit["level"]
-                        if self.committed_text.endswith(old):
-                            self.committed_text = self.committed_text[: -len(old)]
-                        self.policy.ingest_event(
-                            {
-                                "type": "explicit_undo_normal4",
-                                "event_id": self.last_auto_commit["event_id"],
-                                "level": lvl,
-                                "trigger_code": trig,
-                                "full_code": self.last_auto_commit["full_code"],
-                                "wrong_text": old,
-                                "context_before": self.last_auto_commit["context_before"],
-                            }
-                        )
-                        self.composing = trig
-                        self.page = 0
-                        self.normal_4key_lock = True
-                        self.last_auto_commit = None
-                        self.last_action = f"按 v 撤回「{old}」，还原「{trig}」并锁定正常 4 键"
-                        return self.snapshot()
-
-                    if self.last_auto_commit["level"] == "L4" and k in ("u", "i"):
-                        rank = 2 if k == "u" else 3
-                        cands = self.last_auto_commit["candidates"]
-                        if len(cands) >= rank:
-                            repl = cands[rank - 1]
-                            old = self.last_auto_commit["committed"]
-                            if self.committed_text.endswith(old):
-                                self.committed_text = self.committed_text[: -len(old)] + repl
-                            self.policy.ingest_event(
-                                {
-                                    "type": "explicit_undo_replace",
-                                    "event_id": self.last_auto_commit["event_id"],
-                                    "level": "L4",
-                                    "trigger_code": self.last_auto_commit["trigger_code"],
-                                    "full_code": self.last_auto_commit["full_code"],
-                                    "wrong_text": old,
-                                    "right_text": repl,
-                                    "picked_rank": rank,
-                                    "context_before": self.last_auto_commit["context_before"],
-                                }
-                            )
-                            self.last_auto_commit = None
-                            self._trigger_live_predict()
-                            self.last_action = f"按 {k} 替换：「{old}」→「{repl}」"
-                            return self.snapshot()
-
-                if k == "Backspace" and elapsed <= 3.5:
-                    old = self.last_auto_commit["committed"]
-                    if self.committed_text:
-                        self.committed_text = self.committed_text[:-1]
-                    self.policy.ingest_event(
-                        {
-                            "type": "editorial_backspace",
-                            "event_id": self.last_auto_commit["event_id"],
-                            "level": self.last_auto_commit["level"],
-                            "trigger_code": self.last_auto_commit["trigger_code"],
-                            "full_code": self.last_auto_commit["full_code"],
-                            "wrong_text": old,
-                            "context_before": self.last_auto_commit["context_before"],
-                        }
-                    )
-                    self.pending_correction = {
-                        "event_id": self.last_auto_commit["event_id"],
-                        "code": self.last_auto_commit["full_code"],
-                        "word": old,
-                        "ts": time.time(),
-                    }
-                    self.last_auto_commit = None
-                    self.last_action = f"改措辞退格（不影响「{old}」直出与顶功）"
-                    return self.snapshot()
-
-                if re.fullmatch(r"[a-z]", k) or k in ("Enter", "Space", ",", "."):
-                    self._confirm_positive()
-
-            if k == "Backspace":
-                self.committed_text = self.committed_text[:-1]
-                self.tracker.on_backspace(1)
-                return self.snapshot(pol)
-            if k == "Enter":
+            self._edit("")
+            self.last_action = "已取消当前编码"
+        elif k in ("Backspace", "BackSpace"):
+            self._backspace()
+        elif k == "Enter":
+            if self.composing:
+                self.committed_text += self.composing + self.pending_keys
+                self._edit("")
+                self.last_action = "确认原码"
+            else:
+                self.policy.ingest_event({"type":"sentence_boundary", "char":"\n"})
                 self.committed_text += "\n"
-                self.tracker.append_punct("\n")
+                self.last_action = "模拟回车"
                 self._trigger_live_predict()
-                self.last_action = "已断句并预热下一句预测"
-                return self.snapshot(pol)
-            if k == "Space":
-                self.committed_text += " "
-                return self.snapshot(pol)
-            if k in (",", "."):
-                p = "，" if k == "," else "。"
-                self.committed_text += p
-                self.tracker.append_punct(p)
-                if k == ".":
-                    self._trigger_live_predict()
-                self.last_action = "逗号续句" if k == "," else "句号断句并预热下一句预测"
-                return self.snapshot(pol)
-            if re.fullmatch(r"[a-z]", k):
-                self.composing = k
-                self.page = 0
-                return self.snapshot(pol)
-            return self.snapshot(pol)
-
-        # Composing non-empty
-        if k == "Backspace":
-            self.composing = self.composing[:-1]
-            if not self.composing:
-                self.normal_4key_lock = False
-            self.page = 0
-            return self.snapshot(pol)
-
-        cands = self._lookup(self.composing, pol)
-
-        if k == "Space":
-            if cands:
-                idx = min(self.page * page_size, len(cands) - 1)
-                ch = cands[idx]
-                self._commit_normal(self.composing, ch["text"], idx, False, False, ch["full_match"])
-                self.last_action = f"空格上屏：「{ch['text']}」"
-            else:
-                self.committed_text += self.composing
-                self.composing = ""
-                self.normal_4key_lock = False
-            return self.snapshot()
-
-        if k == "Enter":
-            self.committed_text += self.composing
-            self.composing = ""
-            self.normal_4key_lock = False
-            self.tracker.append_punct("\n")
-            return self.snapshot(pol)
-
-        if k in (",", "."):
-            p = "，" if k == "," else "。"
-            if cands:
-                idx = min(self.page * page_size, len(cands) - 1)
-                self._commit_normal(self.composing, cands[idx]["text"], idx, False, False, True)
-            self.committed_text += p
-            self.tracker.append_punct(p)
-            return self.snapshot()
-
-        if len(self.composing) % 2 == 0 and k in ("u", "i", "v"):
-            if k in ("u", "i"):
-                offset = 1 if k == "u" else 2
-                tidx = self.page * page_size + offset
-                if tidx < len(cands):
-                    ch = cands[tidx]
-                    self._commit_normal(
-                        self.composing,
-                        ch["text"],
-                        tidx,
-                        False,
-                        True,
-                        ch["full_match"],
-                        semantic_correct_code=str(ch.get("correct_code", "")) if ch.get("type") == "semantic_typo" else "",
-                    )
-                    if ch.get("type") == "semantic_typo":
-                        self.last_action = f"语义纠错上屏：「{ch['text']}」（已学习错码与键位习惯）"
-                    else:
-                        self.last_action = f"按 {k} 选第 {tidx+1} 项：「{ch['text']}」"
-                return self.snapshot()
-            else:
-                nxt = (self.page + 1) * page_size
-                self.page = (self.page + 1) if nxt < len(cands) else 0
-                return self.snapshot(pol)
-
-        # Layer 1 Single-Char Push: 2-key high-purity single char pushes on 3rd key unless prefix3 is protected
-        if len(self.composing) == 2 and cfg.get("single_push_enabled", True) and (not self.normal_4key_lock) and re.fullmatch(r"[a-z]", k):
-            sp = (pol.get("single_push_map") or {}).get(self.composing)
-            if isinstance(sp, dict) and len(str(sp.get("word", ""))) == 1:
-                p3 = self.composing + k
-                live = self.local_ai.get_current() if cfg.get("local_ai_enabled", True) else None
-                live_l4 = (live.get("l4_by_code") or {}) if isinstance(live, dict) else {}
-                is_exempt = bool((pol.get("single_push_exemptions") or {}).get(p3)) or any(
-                    isinstance(lc, str) and lc.startswith(p3) for lc in live_l4.keys()
-                )
-                if not is_exempt and cands:
-                    sp_w = str(sp["word"])
-                    commit_w = sp_w if any(c["text"] == sp_w for c in cands[:3]) else (cands[0]["text"] if len(cands[0]["text"]) == 1 else "")
-                    if commit_w:
-                        self._commit_normal(self.composing, commit_w, 0, True, False, True)
-                        self.composing = k
-                        self.page = 0
-                        self.last_action = f"单字顶功「{commit_w}」"
-                        return self.snapshot()
-
-        if len(self.composing) in (4, 6, 8) and cfg.get("auto_push_5th_key", True) and re.fullmatch(r"[a-z]", k):
-            is_l68_prefix = bool((pol.get("l68_prefixes") or {}).get(self.composing))
-            # Layer 2 Pseudo-Split Fallback: split unfamiliar 4-key pseudo-word (e.g. zoyi=座椅 + t -> 做 + yit)
-            if len(self.composing) == 4 and (not is_l68_prefix) and cfg.get("pseudo_split_enabled", True) and (not self.normal_4key_lock) and cands:
-                c0 = cands[0]
-                if len(c0["text"]) == 2:
-                    live = self.local_ai.get_current() if cfg.get("local_ai_enabled", True) else None
-                    live_l4 = (live.get("l4_by_code") or {}) if isinstance(live, dict) else {}
-                    live_l2 = (live.get("l2_by_code") or {}) if isinstance(live, dict) else {}
-                    protected4 = (
-                        ((pol.get("l4_whitelist") or {}).get(self.composing, {}).get("word") == c0["text"])
-                        or ((pol.get("domain_terms") or {}).get(self.composing, {}).get("word") == c0["text"])
-                        or (live_l4.get(self.composing, {}).get("word") == c0["text"])
-                    )
-                    if not protected4:
-                        split_head = ""
-                        ps = (pol.get("pseudo_split_map") or {}).get(self.composing)
-                        if isinstance(ps, dict) and len(str(ps.get("head_word", ""))) == 1:
-                            split_head = str(ps["head_word"])
-                        else:
-                            ws4 = (pol.get("word_stats") or {}).get(self.composing)
-                            c0_familiar = isinstance(ws4, dict) and ws4.get("word") == c0["text"] and int(ws4.get("commits", 0)) >= 1
-                            if not c0_familiar:
-                                c2_h = self.composing[:2]
-                                p3_t = self.composing[2:] + k
-                                from_live_h = False
-                                cand_h = ""
-                                if isinstance(live_l2.get(c2_h), dict) and len(str(live_l2[c2_h].get("word", ""))) == 1:
-                                    cand_h = str(live_l2[c2_h]["word"])
-                                    from_live_h = True
-                                elif isinstance((pol.get("single_push_map") or {}).get(c2_h), dict):
-                                    cand_h = str(pol["single_push_map"][c2_h].get("word", ""))
-                                elif isinstance((pol.get("word_stats") or {}).get(c2_h), dict):
-                                    ws2 = pol["word_stats"][c2_h]
-                                    if len(str(ws2.get("word", ""))) == 1 and int(ws2.get("commits", 0)) >= 3:
-                                        cand_h = str(ws2["word"])
-                                tail_known = bool((pol.get("tail_prefixes3") or {}).get(p3_t)) or any(
-                                    isinstance(lc, str) and lc.startswith(p3_t) for lc in live_l4.keys()
-                                )
-                                if len(cand_h) == 1 and (tail_known or from_live_h):
-                                    split_head = cand_h
-                        if split_head:
-                            head_code = self.composing[:2]
-                            tail3 = self.composing[2:] + k
-                            self._commit_normal(head_code, split_head, 0, True, False, True)
-                            self.composing = tail3
-                            self.page = 0
-                            self.last_action = f"伪词拆解顶功「{split_head}」→ 保留 {tail3}"
-                            return self.snapshot()
-
-            has_real_word = bool(
-                cands
-                and cands[0]["full_match"]
-                and (cands[0]["type"] == "dict" or (len(self.composing) == 4 and cands[0]["type"] in ("composed", "domain", "l4_live")))
-            )
-            should_push = (len(self.composing) == 8) or ((not is_l68_prefix) and has_real_word)
-            if should_push and cands:
-                idx = min(self.page * page_size, len(cands) - 1)
-                w = cands[idx]["text"]
-                self._commit_normal(self.composing, w, idx, True, False, True)
-                self.composing = k
-                self.page = 0
-                self.last_action = f"顶功上屏「{w}」"
-                return self.snapshot()
-
-        if re.fullmatch(r"[a-z]", k):
-            self.composing += k
-            self.page = 0
-            if len(self.composing) == 2:
-                ok2, reason, conf, ch_word = self._eval_l2_single(self.composing, pol)
-                if ok2 and ch_word:
-                    ev_id = self._next_id()
-                    prev = self.tracker.snapshot()["last_word"]
-                    trig = self.composing
-                    self.committed_text += ch_word
-                    self.composing = ""
-                    self.last_auto_commit = {
-                        "event_id": ev_id,
-                        "level": "L2",
-                        "trigger_code": trig,
-                        "full_code": trig,
-                        "committed": ch_word,
-                        "candidates": [ch_word],
-                        "context_before": prev,
-                        "reason": reason,
-                        "confidence": conf,
-                        "ts": time.time(),
-                        "verified": False,
-                    }
-                    self.policy.ingest_event(
-                        {
-                            "type": "auto_commit",
-                            "event_id": ev_id,
-                            "level": "L2",
-                            "trigger_code": trig,
-                            "full_code": trig,
-                            "committed": ch_word,
-                            "candidates": [ch_word],
-                            "reason": reason,
-                            "confidence": conf,
-                            "context_before": prev,
-                        }
-                    )
-                    self._trigger_live_predict()
-                    self.last_action = f"L2 单字直出「{ch_word}」（按 v 可还原 {trig} 走正常 4 键）"
-                    return self.snapshot()
-
-            elif len(self.composing) == 4:
-                new_cands = self._lookup(self.composing, pol)
-                ok4, reason, conf = self._eval_l4(self.composing, new_cands, pol)
-                if ok4 and new_cands:
-                    word = new_cands[0]["text"]
-                    ev_id = self._next_id()
-                    prev = self.tracker.snapshot()["last_word"]
-                    code = self.composing
-                    ctexts = [c["text"] for c in new_cands[:5]]
-                    self.committed_text += word
-                    self.composing = ""
-                    self.last_auto_commit = {
-                        "event_id": ev_id,
-                        "level": "L4",
-                        "trigger_code": code,
-                        "full_code": code,
-                        "committed": word,
-                        "candidates": ctexts,
-                        "context_before": prev,
-                        "reason": reason,
-                        "confidence": conf,
-                        "ts": time.time(),
-                        "verified": False,
-                    }
-                    self.policy.ingest_event(
-                        {
-                            "type": "auto_commit",
-                            "event_id": ev_id,
-                            "level": "L4",
-                            "trigger_code": code,
-                            "full_code": code,
-                            "committed": word,
-                            "candidates": ctexts,
-                            "reason": reason,
-                            "confidence": conf,
-                            "context_before": prev,
-                        }
-                    )
-                    self._trigger_live_predict()
-                    self.last_action = f"L4 四键直出「{word}」（{int(conf*100)}%）"
-                    return self.snapshot()
-
-            elif len(self.composing) in (6, 8):
-                new_cands = self._lookup(self.composing, pol)
-                ok68, lvl, reason, conf = self._eval_l68(self.composing, new_cands, pol)
-                if ok68 and new_cands:
-                    word = new_cands[0]["text"]
-                    ev_id = self._next_id()
-                    prev = self.tracker.snapshot()["last_word"]
-                    code = self.composing
-                    ctexts = [c["text"] for c in new_cands[:5]]
-                    self.committed_text += word
-                    self.composing = ""
-                    self.last_auto_commit = {
-                        "event_id": ev_id,
-                        "level": lvl,
-                        "trigger_code": code,
-                        "full_code": code,
-                        "committed": word,
-                        "candidates": ctexts,
-                        "context_before": prev,
-                        "reason": reason,
-                        "confidence": conf,
-                        "ts": time.time(),
-                        "verified": False,
-                    }
-                    self.policy.ingest_event(
-                        {
-                            "type": "auto_commit",
-                            "event_id": ev_id,
-                            "level": lvl,
-                            "trigger_code": code,
-                            "full_code": code,
-                            "committed": word,
-                            "candidates": ctexts,
-                            "reason": reason,
-                            "confidence": conf,
-                            "context_before": prev,
-                        }
-                    )
-                    self._trigger_live_predict()
-                    self.last_action = f"{lvl} 整体长词直出「{word}」"
-                    return self.snapshot()
-
-            return self.snapshot(pol)
-
-        return self.snapshot(pol)
-
-    def _commit_normal(
-        self,
-        code: str,
-        word: str,
-        selected_index: int,
-        was_push: bool,
-        no_num: bool,
-        full_match: bool = True,
-        semantic_correct_code: str = "",
-    ) -> None:
-        self.committed_text += word
-        if not full_match and len(code) > 2:
-            used_code = code[:2]
-            self.composing = code[2:]
         else:
-            used_code = code
-            self.composing = ""
-            self.normal_4key_lock = False
-        self.page = 0
+            pol = self.policy.build_policy()
+            menu = self._menu(pol)
+            even = self._selection_letters(menu)
+            if k in ("Tab","-","=") or (k=="v" and (self.page>0 or even)):
+                if not menu:
+                    return self.snapshot(pol)
+                step = -1 if k in ("v","-") else 1
+                self.page = max(0,min(self.page+step,(len(menu)-1)//PAGE))
+                self.last_action = "上一页" if step<0 else "下一页"
+            elif k in ("Space","1","2","3") or (even and k in ("u","i")):
+                offset = {"Space":0, "1":0, "2":1, "3":2, "u":1, "i":2}[k]
+                idx = self.page*PAGE+offset
+                if idx < len(menu):
+                    item = menu[idx]
+                    self._commit(item["text"],item["consumed"],menu,k,idx=idx)
+                elif k=="Space" and not self.composing:
+                    self.committed_text += " "
+            elif k in PUNCT:
+                idx = self.page*PAGE
+                if self.composing and idx < len(menu):
+                    item = menu[idx]
+                    if item["full_match"] and item["type"] != "semantic_typo" and not self.pending_keys:
+                        self._commit(item["text"],item["consumed"],menu,k,idx=idx)
+                if self.composing:
+                    self.last_action = "请先确认当前编码"
+                else:
+                    self.committed_text += PUNCT[k]
+                    self.policy.ingest_event({"type":"sentence_boundary","char":PUNCT[k]})
+                    self._trigger_live_predict()
+                    self.last_action = "标点"
+            elif re.fullmatch("[a-z]", k):
+                decision = None if self.pending_keys else self._push(k,pol,menu)
+                if decision:
+                    width, text = decision
+                    self._commit(text, width, menu, k, push=True)
+                if len(self.composing) >= WINDOW:
+                    self.pending_keys += k
+                    self.last_action = "请选择候选，后续按键已暂存"
+                else:
+                    self._edit(self.composing+k)
+                    if not decision:
+                        self.last_action = "输入中"
+        return self.snapshot()
 
-        prev_word = self.tracker.snapshot()["last_word"]
-        if semantic_correct_code and semantic_correct_code != used_code:
-            self.policy.ingest_event(
-                {
-                    "type": "semantic_typo_pick",
-                    "wrong_code": used_code,
-                    "correct_code": semantic_correct_code,
-                    "committed": word,
-                    "selected_index": selected_index,
-                    "context_before": prev_word,
-                }
-            )
-            if self.composing == "":
-                self._trigger_live_predict()
-            return
-        if self.pending_correction and (time.time() - self.pending_correction["ts"]) <= 6.0:
-            self.policy.ingest_event(
-                {
-                    "type": "correction_pair",
-                    "event_id": self.pending_correction.get("event_id", ""),
-                    "wrong_code": self.pending_correction["code"],
-                    "wrong_word": self.pending_correction["word"],
-                    "right_code": used_code,
-                    "right_word": word,
-                }
-            )
-            self.pending_correction = None
-
-        etype = "auto_push" if was_push else ("manual_select" if no_num else "manual_commit")
-        self.policy.ingest_event(
-            {
-                "type": etype,
-                "code": used_code,
-                "committed": word,
-                "selected_index": selected_index,
-                "context_before": prev_word,
-            }
-        )
-        if self.composing == "":
-            self._trigger_live_predict()
+    def _selection_letters(self, menu: list[dict]) -> bool:
+        return (bool(menu) and menu[0]["type"] != "english"
+                and (len(self.composing) + len(self.pending_keys)) % 2 == 0)
 
     def snapshot(self, pol: dict[str, Any] | None = None) -> dict[str, Any]:
-        p = pol or self.policy.build_policy()
-        cands = self._lookup(self.composing, p) if self.composing else []
-        page_size = 3
-        start = self.page * page_size
-        labels = ["␣", "u", "i"] if (len(self.composing) % 2 == 0) else ["␣", "·", "·"]
-        visible = [
-            {"label": labels[i], "text": c["text"], "comment": c["comment"], "rank": start + i + 1}
-            for i, c in enumerate(cands[start : start + page_size])
-        ]
-        undo_info = None
-        if self.last_auto_commit:
-            rem = max(0.0, float(p["settings"].get("undo_window_sec", 4.5)) - (time.time() - self.last_auto_commit["ts"]))
-            if rem > 0:
-                undo_info = {
-                    "level": self.last_auto_commit["level"],
-                    "trigger_code": self.last_auto_commit["trigger_code"],
-                    "committed": self.last_auto_commit["committed"],
-                    "candidates": self.last_auto_commit["candidates"],
-                }
-
+        menu = self._menu(pol or self.policy.build_policy())
+        start = self.page*PAGE
+        selection_letters = self._selection_letters(menu)
+        labels = ("␣","u","i") if selection_letters else ("␣","2","3")
+        visible = [dict(c,label=labels[i],rank=start+i+1) for i,c in enumerate(menu[start:start+PAGE])]
         live = self.local_ai.get_current()
-        matching = [
-            it for it in live.get("items", []) if not self.composing or it["code"].startswith(self.composing)
-        ]
-        return {
-            "committed_text": self.committed_text,
-            "composing": self.composing,
-            "normal_4key_lock": self.normal_4key_lock,
-            "page": self.page + 1,
-            "total_pages": max(1, (len(cands) + page_size - 1) // page_size) if cands else 0,
-            "candidates": visible,
-            "undo_banner": undo_info,
-            "last_action": self.last_action,
-            "sentence": self.tracker.snapshot(),
-            "live_predictions": {
-                "sentence": live.get("sentence", ""),
-                "scene": live.get("scene", "general"),
-                "provider": live.get("provider", "idle"),
-                "graph_ms": live.get("graph_ms", 0),
-                "llm_ms": live.get("llm_ms", 0),
-                "items": matching[:8],
-            },
-        }
+        matches = [item for item in live.get("items", []) if item.get("code","").startswith(canonical(self.composing))]
+        return dict(isolated=self.isolated, committed_text=self.committed_text, composing=self.composing,
+                    pending_keys=self.pending_keys, page=self.page+1, total_pages=(len(menu)+PAGE-1)//PAGE,
+                    next_page_key="Tab", previous_page_key="v" if self.page or selection_letters else "-",
+                    candidates=visible, last_action=self.last_action, sentence=self.tracker.snapshot(),
+                    normal_4key_lock=False, undo_banner=None,
+                    live_predictions=dict(sentence=live.get("sentence",""), scene=live.get("scene","general"),
+                                          provider=live.get("provider","idle"), graph_ms=live.get("graph_ms",0),
+                                          llm_ms=live.get("llm_ms",0), items=matches[:8]))

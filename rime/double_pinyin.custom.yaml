@@ -1,5 +1,5 @@
 # 流韵 RimeFlow · 雾凇自然码双拼配置
-# 架构：雾凇全量大词库兜底 + 三组平翘舌模糊音(z=zh, c=ch, s=sh) + 二码单字 / 四码词条节奏 + v撤回锁标准四码
+# 动态八码。普通双拼只接受完整音节，一码单字由流韵翻译器单独提供。
 
 patch:
   schema/name: "流韵双拼"
@@ -10,8 +10,9 @@ patch:
     - lua_processor@*select_character
     - ascii_composer
     - recognizer
-    - key_binder
+    # 中文菜单先处理 Tab 下翻，否则默认绑定会把 Tab 改成 Shift+Right。
     - lua_processor@*zrm_flow_processor
+    - key_binder
     - speller
     - punctuator
     - selector
@@ -21,6 +22,7 @@ patch:
   engine/translators:
     - punct_translator
     - script_translator
+    - lua_translator@*zrm_flow_processor*shortcut
     - lua_translator@*zrm_flow_translator
     - lua_translator@*date_translator
     - lua_translator@*lunar
@@ -46,7 +48,7 @@ patch:
     - lua_filter@*search@radical_pinyin
     - uniquifier
 
-  # 专注两字词 + 单字节奏，大词库兜底绝不缺词
+  # 允许短词组句，禁止按单个声母补全整词。
   translator/enable_word_completion: false
   translator/max_sentences: 1
 
@@ -54,6 +56,7 @@ patch:
   menu/alternative_select_labels: ["␣", "u", "i"]
 
   # 自然码 + 三组平翘舌模糊音（解放声母位 v/i/u，韵母位 v/i/u 完整保留）
+  speller/auto_select: false
   speller/algebra:
     - erase/^xx$/
     - xform/^zh/z/
@@ -85,7 +88,6 @@ patch:
     - xform/(.)ou$/$1Ⓑ/
     - xform/in$/Ⓝ/
     - xlit/ⓆⓌⓇⓉⓎⓄⓅⓈⒹⒻⒼⒽⓂⒿⒸⓀⓁⓏⓍⓋⒷⓃ/qwrtyopsdfghmjcklzxvbn/
-    - abbrev/^([a-z]).$/$1/
 
   pin_cand_filter:
     - "d\t的"
